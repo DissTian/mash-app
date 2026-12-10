@@ -266,6 +266,45 @@ describe("CommandEditor pagination", () => {
     expect(within(screen.getByRole("group", { name: "前排 3 技能" })).getByRole("button", { name: "技能 2" })).not.toHaveClass("is-used");
   });
 
+  it("hands configured Grand turns to the Grand flow and blank turns to auto battle", async () => {
+    const user = userEvent.setup();
+    const onAutoBattleChange = vi.fn(async () => {});
+    mockInvoke(async command => {
+      if (command === "load_advanced_battle_scenes") {
+        return [{ id: "advanced", turns: [{ id: "turn", actions: [] }], rules: [] }];
+      }
+      if (command === "list_auto_battle_profiles") {
+        return [{
+          id: "builtin-basic", name: "基础方案", description: "", builtin: true, updatedAt: 0,
+          strategy: {
+            skill: { mode: "readyOnly", selected: [], includeMysticCode: false, order: "servantMajor" },
+            skillTarget: { mode: "ownerSlot", selectedSlot: null },
+            noblePhantasm: { mode: "allReady", maxCount: 3 },
+            commandCard: { mode: "sameColor", colorOrder: ["buster", "arts", "quick"] },
+            enemyTarget: { mode: "default", selected: null },
+            failure: "skipStep",
+          },
+        }];
+      }
+      return [];
+    });
+
+    renderWithTheme(
+      <CommandEditor
+        projectId="grand-takeover"
+        advancedMode
+        partyLineup={[makeServant(1, "甲")]}
+        onAutoBattleChange={onAutoBattleChange}
+      />,
+    );
+
+    expect(
+      await screen.findByText(/未配置技能的冠位回合由自动战斗接管/),
+    ).toBeInTheDocument();
+    await user.click(await screen.findByRole("switch", { name: "自动战斗接管" }));
+    expect(onAutoBattleChange).toHaveBeenCalledWith(true, "builtin-basic");
+  });
+
   it.each([false, true])("shares saved commands when switching skill layout (advanced=%s)", async advancedMode => {
     const user = userEvent.setup();
     const action: PreparationAction = { type: "equipment", id: "same-action", skill: "skill_1", target: null };

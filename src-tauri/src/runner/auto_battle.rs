@@ -230,15 +230,38 @@ pub(crate) fn auto_equipment_skill_plan(strategy: &AutoBattleStrategy) -> Vec<us
     (0..3).collect()
 }
 
+/// Whether one Grand turn still carries manual configuration.
+///
+/// A Grand project can mix hand-configured turns with automatic ones. A turn
+/// keeps the Grand flow when it has explicit skill actions, or when its scene
+/// carries hand-written advanced rules, startup conditions, an automatic
+/// Order Change, or control actions. Control actions are scripted on the
+/// Attack screen and interleave with the turn plan, so their presence keeps
+/// the whole scene manual. Everything else hands the turn to the auto system.
+pub(crate) fn grand_turn_has_manual_config(scene: &AdvancedBattleScene, turn_index: usize) -> bool {
+    let uses_written_rules = !scene.rules.is_empty() && !uses_advanced_strategy_flow(scene);
+    if uses_written_rules
+        || !scene.command_conditions.is_empty()
+        || scene.grand_auto_order_change == Some(true)
+        || !scene.control_actions.is_empty()
+    {
+        return true;
+    }
+    advanced_turn_actions(scene, turn_index).is_some_and(|actions| !actions.is_empty())
+}
+
 impl Runner {
+    /// True whenever a strategy snapshot was resolved for this run. Grand
+    /// projects can enable takeover as well; the normal-mode turn walk and
+    /// the Grand turn walk each decide per turn whether they own the fight.
     pub(crate) fn auto_battle_enabled(&self) -> bool {
-        self.auto_battle.is_some() && !self.advanced_mode
+        self.auto_battle.is_some()
     }
 
     /// True when the current `(battle scene, turn)` has no manual commands
     /// left, so the auto system owns this turn.
     pub(crate) fn auto_takeover_for_current_state(&self) -> bool {
-        if !self.auto_battle_enabled() {
+        if !self.auto_battle_enabled() || self.advanced_mode {
             return false;
         }
         match normal_turn_for_current_state(
@@ -251,6 +274,68 @@ impl Runner {
                 over_configured || !battle_turn_has_manual_config(&turn)
             }
         }
+    }
+
+    /// 0-based index of the Grand turn currently being played. The Grand turn
+    /// map counts executed turns, so after the startup turn it always points
+    /// one past the turn whose cards are on screen.
+    fn grand_current_turn_index(&self, scene_index: usize) -> usize {
+        let executed_turns = *self
+            .battle
+            .advanced_turn_indices
+            .get(&scene_index)
+            .unwrap_or(&0);
+        if self.battle.advanced_startup_done.contains(&scene_index) {
+            executed_turns.saturating_sub(1)
+        } else {
+            executed_turns
+        }
+    }
+
+    /// Whether the auto-battle system owns one specific Grand turn.
+    pub(crate) fn grand_takeover_for_turn(&self, scene_index: usize, turn_index: usize) -> bool {
+        if !self.auto_battle_enabled() || !self.advanced_mode {
+            return false;
+        }
+        let Some(scene) = self.advanced_scenes.get(scene_index) else {
+            // A scene without configuration has nothing manual to protect.
+            return true;
+        };
+        !grand_turn_has_manual_config(scene, turn_index)
+    }
+
+    /// Whether the auto-battle system owns the turn behind the current Attack
+    /// screen.
+    pub(crate) fn grand_takeover_for_current_attack(&self) -> bool {
+        let scene_index = self.battle.current_scene_index;
+        self.grand_takeover_for_turn(scene_index, self.grand_current_turn_index(scene_index))
+    }
+
+    /// Run the auto skill plan once for one Grand turn. Every
+    /// `(scene, turn)` runs at most once so repeated polling cannot replay
+    /// the same skills.
+    pub(crate) fn execute_grand_takeover_skills(
+        &mut self,
+        turn_index: usize,
+    ) -> AutomationResult<bool> {
+        let scene_index = self.battle.current_scene_index;
+        let turn_key = (scene_index, turn_index);
+        if self.battle.auto_skills_turn_key == Some(turn_key) {
+            return Ok(true);
+        }
+        self.emit(
+            "Battle",
+            &format!(
+                "自动战斗接管：Battle {} Turn {} 执行技能",
+                scene_index + 1,
+                turn_index + 1
+            ),
+        );
+        if !self.execute_auto_skills()? {
+            return Ok(false);
+        }
+        self.battle.auto_skills_turn_key = Some(turn_key);
+        Ok(true)
     }
 
     pub(crate) fn auto_enemy_target(&self) -> Option<String> {
@@ -1286,5 +1371,114 @@ mod tests {
 
         strategy.enemy_target.selected = Some(9);
         assert_eq!(auto_enemy_target_for(&strategy), None);
+    }
+
+    fn grand_scene(json: serde_json::Value) -> AdvancedBattleScene {
+        serde_json::from_value(json).expect("Grand scene fixture")
+    }
+
+    fn empty_grand_scene() -> AdvancedBattleScene {
+        grand_scene(serde_json::json!({"id": "scene_1"}))
+    }
+
+    fn configured_servant_action() -> serde_json::Value {
+        serde_json::json!({
+            "type": "servant",
+            "id": "action_1",
+            "servant": "servant_1",
+            "skill": "skill_1",
+            "target": "servant_1",
+        })
+    }
+
+    #[test]
+    fn grand_takeover_owns_turns_without_manual_configuration() {
+        let scene = empty_grand_scene();
+        assert!(!grand_turn_has_manual_config(&scene, 0));
+        assert!(!grand_turn_has_manual_config(&scene, 3));
+    }
+
+    #[test]
+    fn grand_takeover_keeps_configured_turns_to_the_grand_flow() {
+        let scene = grand_scene(serde_json::json!({
+            "id": "scene_1",
+            "turns": [
+                {"id": "turn_1", "actions": [configured_servant_action()]},
+                {"id": "turn_2", "actions": []},
+            ],
+        }));
+        assert!(grand_turn_has_manual_config(&scene, 0));
+        assert!(!grand_turn_has_manual_config(&scene, 1));
+        // Beyond the configured turns there is nothing to execute.
+        assert!(!grand_turn_has_manual_config(&scene, 2));
+    }
+
+    #[test]
+    fn grand_takeover_treats_legacy_startup_actions_as_turn_one() {
+        let scene = grand_scene(serde_json::json!({
+            "id": "scene_1",
+            "startupActions": [configured_servant_action()],
+        }));
+        assert!(grand_turn_has_manual_config(&scene, 0));
+        assert!(!grand_turn_has_manual_config(&scene, 1));
+    }
+
+    #[test]
+    fn grand_takeover_keeps_control_action_scenes_manual() {
+        let scene = grand_scene(serde_json::json!({
+            "id": "scene_1",
+            "controlActions": [configured_servant_action()],
+        }));
+        // Control actions are scripted on the Attack screen and interleave
+        // with the turn plan, so the whole scene stays with the Grand flow.
+        assert!(grand_turn_has_manual_config(&scene, 0));
+        assert!(grand_turn_has_manual_config(&scene, 4));
+    }
+
+    #[test]
+    fn grand_takeover_keeps_startup_conditions_and_auto_order_change_manual() {
+        let conditioned = grand_scene(serde_json::json!({
+            "id": "scene_1",
+            "commandConditions": [
+                {"slot": 0, "servant": "servant_1", "suit": "buster"},
+                {"slot": 1, "servant": "any", "suit": "any"},
+                {"slot": 2, "servant": "any", "suit": "any"},
+            ],
+        }));
+        assert!(grand_turn_has_manual_config(&conditioned, 0));
+
+        let auto_swap = grand_scene(serde_json::json!({
+            "id": "scene_1",
+            "grandAutoOrderChange": true,
+        }));
+        assert!(grand_turn_has_manual_config(&auto_swap, 0));
+    }
+
+    #[test]
+    fn grand_takeover_keeps_written_rules_but_not_ignored_ones() {
+        let written_rules = grand_scene(serde_json::json!({
+            "id": "scene_1",
+            "rules": [{
+                "id": "rule_1",
+                "npConditionGroups": [],
+                "commandConditionGroups": [],
+                "actions": [],
+            }],
+        }));
+        assert!(grand_turn_has_manual_config(&written_rules, 0));
+
+        // A scene that also carries strategy input runs the strategy flow, so
+        // the legacy rules are inert and takeover may own the turn.
+        let strategy_flow = grand_scene(serde_json::json!({
+            "id": "scene_1",
+            "mainOutput": {"servant": "servant_1", "outputType": "np"},
+            "rules": [{
+                "id": "rule_1",
+                "npConditionGroups": [],
+                "commandConditionGroups": [],
+                "actions": [],
+            }],
+        }));
+        assert!(!grand_turn_has_manual_config(&strategy_flow, 0));
     }
 }

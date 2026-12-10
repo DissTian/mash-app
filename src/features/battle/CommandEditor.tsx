@@ -87,6 +87,9 @@ export function CommandEditor({
         grandClassDefinition={grandClassDefinition}
         grandCardStrategy={grandCardStrategy}
         grandCardPriorityEnabled={grandCardPriorityEnabled}
+        autoBattleTakeover={autoBattleTakeover}
+        autoBattleProfileId={autoBattleProfileId}
+        onAutoBattleChange={onAutoBattleChange}
         onGrandServantsChange={onGrandServantsChange}
         onGrandCardStrategyChange={onGrandCardStrategyChange}
       />

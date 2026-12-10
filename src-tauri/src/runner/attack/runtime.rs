@@ -41,6 +41,11 @@ impl Runner {
                 .is_some_and(|strategy| strategy.noble_phantasm.mode != NoblePhantasmUseMode::Off);
         }
         if self.advanced_mode {
+            if self.grand_takeover_for_current_attack() {
+                return self.auto_battle.as_ref().is_some_and(|strategy| {
+                    strategy.noble_phantasm.mode != NoblePhantasmUseMode::Off
+                });
+            }
             return self
                 .advanced_scenes
                 .get(self.battle.current_scene_index)
@@ -67,14 +72,40 @@ impl Runner {
         scene: &AdvancedBattleScene,
     ) -> AutomationResult<bool> {
         let scene_index = self.battle.current_scene_index;
-        if !self.battle.advanced_startup_done.contains(&scene_index) {
-            return Ok(true);
-        }
+        let startup_done = self.battle.advanced_startup_done.contains(&scene_index);
         let completed_turn_count = *self
             .battle
             .advanced_turn_indices
             .get(&scene_index)
             .unwrap_or(&0);
+        // Startup is normally driven from the Battle branch, but a scene whose
+        // startup had to be decided on the Attack screen can still reach here
+        // with the flag unset. Run the auto plan for Turn 1 instead of
+        // stalling the whole fight.
+        let takeover_turn_index = if startup_done {
+            completed_turn_count
+        } else {
+            0
+        };
+        if self.grand_takeover_for_turn(scene_index, takeover_turn_index) {
+            if !self.execute_grand_takeover_skills(takeover_turn_index)? {
+                return Ok(false);
+            }
+            self.battle
+                .advanced_control_indices
+                .insert(scene_index, scene.control_actions.len());
+            self.battle
+                .advanced_startup_control_indices
+                .insert(scene_index, scene.control_actions.len());
+            self.battle.advanced_startup_done.insert(scene_index);
+            self.battle
+                .advanced_turn_indices
+                .insert(scene_index, takeover_turn_index + 1);
+            return Ok(true);
+        }
+        if !startup_done {
+            return Ok(true);
+        }
         let Some(turn_actions) = advanced_turn_actions(scene, completed_turn_count) else {
             return Ok(true);
         };
@@ -132,6 +163,21 @@ impl Runner {
     ) -> AutomationResult<bool> {
         let scene_index = self.battle.current_scene_index;
         if self.battle.advanced_startup_done.contains(&scene_index) {
+            return Ok(true);
+        }
+        if self.grand_takeover_for_turn(scene_index, 0) {
+            self.battle
+                .advanced_control_indices
+                .insert(scene_index, scene.control_actions.len());
+            self.battle
+                .advanced_startup_control_indices
+                .insert(scene_index, scene.control_actions.len());
+            self.battle.advanced_startup_done.insert(scene_index);
+            self.battle.advanced_turn_indices.insert(scene_index, 1);
+            if !self.execute_grand_takeover_skills(0)? {
+                return Ok(false);
+            }
+            self.emit("Battle", "自动战斗接管：Turn 1 技能完成，进入自动战斗");
             return Ok(true);
         }
         let executed_control_count = *self
@@ -205,6 +251,20 @@ impl Runner {
         }
 
         if self.advanced_mode {
+            if self.grand_takeover_for_current_attack() {
+                // Takeover owns this turn: the profile's card, NP and target
+                // policy replaces the Grand card strategy, so command-card
+                // owners are not needed for the selection.
+                let party_ids = match self.advanced_scenes.get(self.battle.current_scene_index) {
+                    Some(scene) => self.advanced_current_party_ids(scene),
+                    None => self.build_party_ids(),
+                };
+                let Some((cards, nps)) = self.read_attack_state(&party_ids, false, true)? else {
+                    return Ok(());
+                };
+                self.pick_and_tap_auto(&cards, &nps)?;
+                return Ok(());
+            }
             let party_ids = self
                 .advanced_scenes
                 .get(self.battle.current_scene_index)
@@ -599,7 +659,9 @@ impl Runner {
                 self.emit("Attack", "指令卡尚未完全出现，等待卡面稳定后重试");
                 thread::sleep(ACTION_DELAY);
             };
-            let message = if self.auto_takeover_for_current_state() {
+            let message = if self.auto_takeover_for_current_state()
+                || (self.advanced_mode && self.grand_takeover_for_current_attack())
+            {
                 "自动战斗：跳过指令卡归属识别，按卡面颜色选卡"
             } else {
                 "未配置普通指令卡，跳过指令卡归属识别"

@@ -187,14 +187,14 @@ pub(crate) fn reset_profile(
 
 /// Pick the strategy a run should use. Referenced profiles win, a missing id
 /// falls back to the builtin profile, and an invalid profile falls back to the
-/// builtin strategy instead of failing the run.
+/// builtin strategy instead of failing the run. Grand (advanced) projects use
+/// the same resolution; the runner decides per turn which dimensions apply.
 pub(crate) fn resolve_auto_battle_strategy_from_file(
     file: &AutoBattleProfilesFile,
     enabled: bool,
     profile_id: Option<&str>,
-    advanced_mode: bool,
 ) -> Option<AutoBattleStrategy> {
-    if !enabled || advanced_mode {
+    if !enabled {
         return None;
     }
     let requested = profile_id.and_then(|id| file.profiles.iter().find(|profile| profile.id == id));
@@ -212,14 +212,10 @@ pub(crate) fn resolve_auto_battle_strategy(
     app: &tauri::AppHandle,
     enabled: bool,
     profile_id: Option<&str>,
-    advanced_mode: bool,
 ) -> Result<Option<AutoBattleStrategy>, String> {
     let file = read_auto_battle_profiles_from_path(&auto_battle_profiles_file_path(app))?;
     Ok(resolve_auto_battle_strategy_from_file(
-        &file,
-        enabled,
-        profile_id,
-        advanced_mode,
+        &file, enabled, profile_id,
     ))
 }
 
@@ -415,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn run_resolution_honors_reference_defaults_and_advanced_mode() {
+    fn run_resolution_honors_reference_defaults_and_grand_projects() {
         let mut file = fixture_file();
         file.profiles.push(AutoBattleProfile {
             id: "user-2".into(),
@@ -434,22 +430,21 @@ mod tests {
             updated_at: 0,
         });
 
-        let selected = resolve_auto_battle_strategy_from_file(&file, true, Some("user-2"), false)
+        let selected = resolve_auto_battle_strategy_from_file(&file, true, Some("user-2"))
             .expect("selected profile");
         assert_eq!(selected.skill.mode, SkillUseMode::Off);
 
         // Unknown reference falls back to the builtin basic profile.
-        let fallback = resolve_auto_battle_strategy_from_file(&file, true, Some("missing"), false)
+        let fallback = resolve_auto_battle_strategy_from_file(&file, true, Some("missing"))
             .expect("fallback profile");
         assert_eq!(fallback.skill.mode, SkillUseMode::ReadyOnly);
 
         // No reference means builtin.
-        let default = resolve_auto_battle_strategy_from_file(&file, true, None, false)
-            .expect("default profile");
+        let default =
+            resolve_auto_battle_strategy_from_file(&file, true, None).expect("default profile");
         assert_eq!(default.skill.mode, SkillUseMode::ReadyOnly);
 
-        assert!(resolve_auto_battle_strategy_from_file(&file, false, None, false).is_none());
-        assert!(resolve_auto_battle_strategy_from_file(&file, true, None, true).is_none());
+        assert!(resolve_auto_battle_strategy_from_file(&file, false, None).is_none());
     }
 
     #[test]

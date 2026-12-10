@@ -7,15 +7,25 @@ interface Props {
   enabled: boolean;
   profileId: string | null;
   disabled?: boolean;
+  /** `grand` explains the per-turn handoff used by Grand battles. */
+  variant?: "normal" | "grand";
   onChange: (enabled: boolean, profileId: string | null) => Promise<void>;
 }
 
 /**
- * Project-level handoff switch shown in the normal-mode command editor.
- * Manual commands keep priority; the auto system only takes over once the
- * current `(battle, turn)` has no configured commands left.
+ * Project-level handoff switch shown in the command editor. Manual commands
+ * keep priority; the auto system only takes over once the current
+ * `(battle, turn)` has no configured commands left. Grand battles apply the
+ * same per-turn rule, where a takeover turn also uses the profile's card and
+ * enemy-target policy instead of the Grand card strategy.
  */
-export function AutoBattleTakeoverPanel({ enabled, profileId, disabled = false, onChange }: Props) {
+export function AutoBattleTakeoverPanel({
+  enabled,
+  profileId,
+  disabled = false,
+  variant = "normal",
+  onChange,
+}: Props) {
   const [profiles, setProfiles] = useState<AutoBattleProfile[] | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -58,7 +68,9 @@ export function AutoBattleTakeoverPanel({ enabled, profileId, disabled = false, 
             自动战斗接管
           </Text>
           <Text size="1" color="gray">
-            手动指令用完后（含没有任何指令的回合）由自动战斗接管
+            {variant === "grand"
+              ? "未配置技能的冠位回合由自动战斗接管：技能、出卡与敌方目标按方案执行，已配置的回合仍按冠位策略"
+              : "手动指令用完后（含没有任何指令的回合）由自动战斗接管"}
           </Text>
         </Flex>
         <Switch

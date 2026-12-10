@@ -725,12 +725,18 @@ impl Runner {
         }
 
         if self.advanced_mode {
-            let target = advanced_enemy_target_for_current_scene(
-                &self.advanced_scenes,
-                self.battle.current_scene_index,
-                tick.needs_exec,
-            )
-            .map(str::to_owned);
+            // A takeover turn follows the auto profile's enemy-target policy;
+            // the configured Grand scene target only applies to Grand turns.
+            let target = if self.grand_takeover_for_current_attack() {
+                self.auto_enemy_target()
+            } else {
+                advanced_enemy_target_for_current_scene(
+                    &self.advanced_scenes,
+                    self.battle.current_scene_index,
+                    tick.needs_exec,
+                )
+                .map(str::to_owned)
+            };
             self.select_enemy_target(target.as_deref())?;
         }
 

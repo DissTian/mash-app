@@ -321,7 +321,6 @@ pub(crate) fn start_automation_with_project(
         app,
         config.auto_battle_takeover,
         config.auto_battle_profile_id.as_deref(),
-        advanced_mode,
     )?;
     let scenes = if advanced_mode || config.interlude_quest.is_some() {
         Vec::new()

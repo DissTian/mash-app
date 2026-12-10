@@ -24,6 +24,7 @@ import { FaceChip } from "./AdvancedFaceChip";
 import { AdvancedCommandCardButton } from "./AdvancedCommandCardButton";
 import { GrandOutputSettings } from "./AdvancedGrandOutputSettings";
 import { GrandCardStrategyPanel } from "./AdvancedGrandStrategyPanel";
+import { AutoBattleTakeoverPanel } from "../battle/AutoBattleTakeoverPanel";
 import {
   EMPTY_STARTUP_ACTIONS,
   SKILL_LABELS,
@@ -85,6 +86,9 @@ interface AdvancedCommandEditorProps {
   grandClassDefinition?: GrandClassDefinition;
   grandCardStrategy?: GrandCardStrategy;
   grandCardPriorityEnabled?: boolean;
+  autoBattleTakeover?: boolean;
+  autoBattleProfileId?: string | null;
+  onAutoBattleChange?: (enabled: boolean, profileId: string | null) => Promise<void>;
   onGrandServantsChange?: (grandServants: GrandServantConfig[]) => void;
   onGrandCardStrategyChange?: (strategy: GrandCardStrategy) => void;
 }
@@ -1076,6 +1080,9 @@ export function AdvancedCommandEditor({
   grandClassDefinition,
   grandCardStrategy,
   grandCardPriorityEnabled = false,
+  autoBattleTakeover = false,
+  autoBattleProfileId = null,
+  onAutoBattleChange,
   onGrandServantsChange,
   onGrandCardStrategyChange,
 }: AdvancedCommandEditorProps) {
@@ -1118,6 +1125,15 @@ export function AdvancedCommandEditor({
     onAddTurn={() => void editor.mutate({type:"addTurn"})} onDeleteTurn={() => void editor.mutate({type:"deleteTurn"})}
     configuredTurn={Boolean(scene.turns?.[activeTurnIndex]?.actions.length)}
   >
+      {onAutoBattleChange && (
+        <AutoBattleTakeoverPanel
+          enabled={autoBattleTakeover}
+          profileId={autoBattleProfileId}
+          disabled={editor.busy || projectBusy}
+          variant="grand"
+          onChange={onAutoBattleChange}
+        />
+      )}
       <AdvancedStrategyEditor key={`${scene.id}:${activeTurnIndex}:${activeStep}`}
           skillEditorLayout={skillEditorLayout}
           scene={scene} partyMembers={initialPartyMembers} faces={faces} skillIcons={skillIcons} commandSpellIcons={commandSpellIcons}
