@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Box, Button, Text } from "@radix-ui/themes";
 import { PageHeader } from "../../components/common/PageHeader";
-import { SectionHeading } from "../../components/common/SectionHeading";
 import { invoke } from "../../tauri";
 import { featureToggles } from "../../featureToggles";
 import type { BattleStartPanel, MysticCodeGender, SkillEditorLayout } from "../../types/appUiSettings";
@@ -9,17 +8,23 @@ import type { Project } from "../../types/project";
 import type { AppColorTheme } from "../../types/theme";
 import { SettingsDataManagementPage } from "./SettingsDataManagementPage";
 import { SettingsBasicPage } from "./SettingsBasicPage";
+import { SettingsAdvancedPage } from "./SettingsAdvancedPage";
 import { SettingsRecognitionPage } from "./SettingsRecognitionPage";
 import { SettingsResourcesPage } from "./SettingsResourcesPage";
 import { SettingsSelfCheckPage } from "./SettingsSelfCheckPage";
 import { SettingsDebugPage } from "./SettingsDebugPage";
+import { SettingsMcpPage } from "./SettingsMcpPage";
+import { SettingsProfilesPage } from "./SettingsProfilesPage";
 
 export type SettingsSection =
   | "basic"
+  | "advanced"
   | "selfCheck"
   | "resources"
   | "dataManagement"
+  | "profiles"
   | "recognition"
+  | "mcp"
   | "debug";
 
 interface SettingsPageProps {
@@ -72,6 +77,12 @@ const navItems: Array<{
   },
   {
     group: "game",
+    section: "advanced",
+    label: "高级设置",
+    render: (active) => <SettingsAdvancedPage active={active} />,
+  },
+  {
+    group: "game",
     section: "recognition",
     label: "阈值设置",
     render: (active) => <SettingsRecognitionPage active={active} />,
@@ -86,9 +97,21 @@ const navItems: Array<{
   },
   {
     group: "application",
+    section: "profiles",
+    label: "账号管理",
+    render: () => <SettingsProfilesPage />,
+  },
+  {
+    group: "application",
     section: "debug",
-    label: "调试",
+    label: "应用调试",
     render: (active) => <SettingsDebugPage active={active} />,
+  },
+  {
+    group: "application",
+    section: "mcp",
+    label: "MCP 服务",
+    render: () => <SettingsMcpPage />,
   },
   {
     group: "application",
@@ -202,9 +225,6 @@ export function SettingsPage({
         <div className="settings-page-scroll" key={activeSection} tabIndex={0}
           role="region" aria-label={`${activeItem.label}内容`}>
           <Box className="settings-page-body">
-            <SectionHeading className="settings-page-section-title" english={
-              { basic: "GENERAL", recognition: "RECOGNITION", dataManagement: "PARTY", debug: "DEBUG", resources: "RESOURCES", selfCheck: "SELF CHECK" }[activeSection]
-            } stacked rail>{activeItem.label}</SectionHeading>
             {activeItem.render(open, {
               onProjectsImported, onBattleStartPanelChange, onSkillEditorLayoutChange, mysticCodeGender,
               colorTheme, onColorThemeChange,

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
 import type { ComponentProps } from "react";
-import { fireEvent, screen, within } from "@testing-library/react";
+import { act, fireEvent, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithTheme } from "../../../test/renderWithTheme";
 import { ProjectBar } from "../ProjectBar";
@@ -30,7 +31,9 @@ describe("ProjectBar", () => {
     { id: "saber", label: "剑阶冠位", servantClass: "Saber", roles: [], cardPriorityEnabled: true, autoOrderChangeRoles: [], validationMessage: "" },
     { id: "lancer", label: "枪阶冠位", servantClass: "Lancer", roles: [], cardPriorityEnabled: false, autoOrderChangeRoles: [], validationMessage: "" },
     { id: "rider", label: "骑阶冠位", servantClass: "Rider", roles: [], cardPriorityEnabled: false, autoOrderChangeRoles: [], validationMessage: "" },
+    { id: "caster", label: "术阶冠位", servantClass: "Caster", roles: [{ role: "main", label: "主", required: true }, { role: "deputy", label: "副", required: false }], cardPriorityEnabled: false, autoOrderChangeRoles: ["main"], validationMessage: "术阶戴冠战需要选择主冠位，副冠位可选" },
     { id: "assassin", label: "杀阶冠位", servantClass: "Assassin", roles: [{ role: "main", label: "主", required: true }, { role: "deputy", label: "副", required: false }], cardPriorityEnabled: false, autoOrderChangeRoles: ["main"], validationMessage: "杀阶戴冠战需要选择主冠位，副冠位可选" },
+    { id: "archer", label: "弓阶冠位", servantClass: "Archer", roles: [{ role: "main", label: "主", required: true }, { role: "deputy", label: "副", required: false }], cardPriorityEnabled: false, autoOrderChangeRoles: ["main"], validationMessage: "弓阶戴冠战需要选择主冠位，副冠位可选" },
     { id: "berserker", label: "狂阶冠位", servantClass: "Berserker", roles: [], cardPriorityEnabled: true, autoOrderChangeRoles: [], validationMessage: "" },
     { id: "extra1Fire", label: "Extra1 · 火", servantClass: "Extra1", selectionGroup: "extra1", selectionGroupLabel: "额外职阶 Ⅰ 冠位", selectionOptionLabel: "火", roles: [], cardPriorityEnabled: false, autoOrderChangeRoles: [], validationMessage: "" },
     { id: "extra1Earth", label: "Extra1 · 地", servantClass: "Extra1", selectionGroup: "extra1", selectionGroupLabel: "额外职阶 Ⅰ 冠位", selectionOptionLabel: "地", roles: [], cardPriorityEnabled: false, autoOrderChangeRoles: [], validationMessage: "" },
@@ -374,6 +377,25 @@ describe("ProjectBar", () => {
     expect(onCreateProject).toHaveBeenCalledWith("队伍 2", true, "assassin", null);
   });
 
+  it.each([
+    { id: "archer", label: "弓阶冠位" },
+    { id: "caster", label: "术阶冠位" },
+  ])("creates a $id grand project from the create dialog", async ({ id, label }) => {
+    const user = userEvent.setup();
+    const onCreateProject = vi.fn();
+    renderProjectBar({ onCreateProject });
+
+    await user.click(screen.getByRole("button", { name: /队伍操作/ }));
+    await user.click(await screen.findByRole("menuitem", { name: /新建队伍/ }));
+    await user.click(await screen.findByRole("combobox", { name: "队伍模式" }));
+    await user.click(await screen.findByRole("option", { name: "戴冠战模式" }));
+    await user.click(screen.getByRole("combobox", { name: "冠位职阶" }));
+    await user.click(await screen.findByRole("option", { name: label }));
+    await user.click(screen.getByRole("button", { name: "新建" }));
+
+    expect(onCreateProject).toHaveBeenCalledWith("队伍 2", true, id, null);
+  });
+
   it("selects Extra group first and then its stage attribute", async () => {
     const user = userEvent.setup();
     const onCreateProject = vi.fn();
@@ -437,6 +459,139 @@ describe("ProjectBar", () => {
     await user.click(await screen.findByRole("menuitem", { name: /队伍设置/ }));
 
     expect(onOpenProjectSettings).toHaveBeenCalledOnce();
+  });
+
+  it("opens autofill under settings, changes records, confirms Mash Cost and applies only on request", async () => {
+    const user = userEvent.setup();
+    const saved: Project = {
+      ...makeProject("p1", "项目甲"),
+      supportGrandMode: true,
+      supportGrandCraftEssenceIdLists: [[], [286], [2052]],
+      supportGrandCraftEssenceMlbRequired: [false, false, true],
+    };
+    const applied = vi.fn();
+    const slots = saved.slots.map((s, i) => ({
+      id: s.id, support: s.type === "support", servantId: i === 0 ? 2 : i === 2 || i === 3 ? 1 : null, variant: i === 3 ? "1:1" : null,
+      ceId: i < 2 ? 330 : null, mlb: i < 2 ? i === 0 : null, addedMember: i === 3, addedCe: false,
+      reward: i === 0 ? { ceId: 910, mlb: true, added: true } : undefined,
+      before: 0, after: i === 0 ? 1674000 : 0, note: null,
+      bonuses: i === 0 ? [{ kind: "equipment", slot: 0, rate: 1000 }, { kind: "rewardEquipment", slot: 0, id: 910, rate: 500 }, { kind: "borrowed", ids: [2052], rate: 2000, traitLabels: ["秩序", "善"] }, { kind: "frontline", rate: 2000 }, { kind: "startingSupport", rate: 400 }] : [],
+    }));
+    const preview = { previewId: "new", before: 0, after: 1674000, beforeCost: 0, afterCost: 12, cap: 112,
+      slots, blockers: [], warnings: ["库存提示样例"], tiers: [], rewardTiers: [], forms: [] };
+    let finish!: (value: typeof preview) => void;
+    const slow = new Promise<typeof preview>((resolve) => { finish = resolve; });
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "list_team_autofill_sources") return ["latest","older"].map((id, i) => ({ id, server: "CN", capturedAt: 1700000000000 - i * 86400000 }));
+      if (cmd === "preview_team_autofill") {
+        const { captureId, confirmations } = args as { captureId: string; confirmations: { forms: Record<string, string> } };
+        if (captureId === "latest") return slow;
+        if (confirmations.forms[1] === "1:3") return {
+          ...preview, previewId: "paladin", afterCost: 28,
+          slots: slots.map((slot) => slot.addedMember ? { ...slot, variant: "1:3" } : slot),
+        };
+        return preview;
+      }
+      if (cmd === "apply_team_autofill") return saved;
+      return null;
+    });
+    renderProjectBar({
+      projects: [saved],
+      autofill: {
+        server: "CN", assetRevision: 0, servants: [],
+        craftEssences: [
+          { id: 330, name: "迦勒底午餐时光", rarity: 5, category: "manaExchange" },
+          { id: 910, name: "迦勒底午茶时光", rarity: 5, category: "manaExchange" },
+          { id: 2052, name: "检查报告", rarity: 5, category: "manaExchange" },
+          { id: 286, name: "高卢战记", rarity: 4, category: "bond" },
+        ],
+        openCapture: vi.fn(),
+        applied,
+      },
+    });
+    await user.click(screen.getByRole("button", { name: "队伍操作" }));
+    const settings = await screen.findByRole("menuitem", { name: "队伍设置" });
+    expect(settings.nextElementSibling).toHaveTextContent("自动补全");
+    await user.click(screen.getByRole("menuitem", { name: "自动补全" }));
+    expect(await screen.findByRole("combobox", { name: "游戏数据" })).toHaveValue("latest");
+    await user.selectOptions(screen.getByRole("combobox", { name: "游戏数据" }), "older");
+    const grid = await screen.findByLabelText("补全预览");
+    expect(within(grid).getAllByRole("columnheader").map((header) => header.textContent)).toEqual([
+      "从者", "普通礼装", "报酬提升礼装", "牵绊加成",
+    ]);
+    const rows = within(grid).getAllByRole("row").slice(1);
+    expect(rows).toHaveLength(6);
+    await user.click(within(rows[0]).getByRole("button", { name: /牵绊加成 \+67.4%/ }));
+    const bonusDialog = screen.getByRole("dialog", { name: "从者 #2的牵绊加成" });
+    expect(within(bonusDialog).getByText("迦勒底午餐时光").closest("li")).toHaveTextContent(/^迦勒底午餐时光\+10%$/);
+    expect(within(bonusDialog).getByText("迦勒底午茶时光").closest("li")).toHaveTextContent(/^迦勒底午茶时光\+5%$/);
+    const conditional = within(bonusDialog).getByText("检查报告").closest("li")!;
+    expect(within(conditional).getByText("秩序")).toBeVisible();
+    expect(within(conditional).getByText("善")).toBeVisible();
+    expect(within(bonusDialog).queryByText(/助战礼装|第 1 位/)).toBeNull();
+    expect(within(bonusDialog).getByText("+10%")).toBeVisible();
+    expect(within(bonusDialog).getByText("从者位于前排")).toBeVisible();
+    expect(within(bonusDialog).getByText("助战位于前排")).toBeVisible();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByText("库存提示样例")).toBeNull();
+    expect(screen.queryByText("收益明细")).toBeNull();
+    const existingMember = within(rows[0]).getByRole("rowheader");
+    const [normal, reward] = within(rows[0]).getAllByRole("cell");
+    expect(within(existingMember).queryByText("新")).toBeNull();
+    expect(within(normal).getByText("迦勒底午餐时光")).toBeVisible();
+    expect(within(normal).queryByText("新")).toBeNull();
+    expect(within(reward).getByText("迦勒底午茶时光")).toBeVisible();
+    expect(within(reward).getByText("新")).toBeVisible();
+    expect(within(reward).getByRole("img", { name: "满破" })).toBeVisible();
+    expect(within(rows[1]).getAllByRole("cell")[1]).toBeEmptyDOMElement();
+    expect(within(rows[1]).queryByRole("img", { name: "满破" })).toBeNull();
+    expect(within(rows[2]).getByLabelText("助战")).toBeVisible();
+    expect(within(rows[2]).getByText("—")).toBeVisible();
+    const [supportNormal, supportReward] = within(rows[2]).getAllByRole("cell");
+    expect(within(supportNormal).getByText("未指定礼装")).toBeVisible();
+    expect(within(supportReward).getByText("检查报告")).toBeVisible();
+    expect(within(supportReward).getByRole("img", { name: "要求满破" })).toBeVisible();
+    expect(within(rows[2]).queryByText("高卢战记")).toBeNull();
+    expect(within(rows[5]).getByText("无礼装")).toBeVisible();
+    await act(async () => { finish({ ...preview, previewId: "stale" }); });
+    const costButton = within(rows[3]).getByRole("button", { name: "更改 Cost" });
+    expect(within(rows[0]).queryByRole("button", { name: "更改 Cost" })).toBeNull();
+    expect(within(rows[2]).queryByRole("button")).toBeNull();
+    await user.click(costButton);
+    const dialog = screen.getByRole("alertdialog", { name: "更改玛修 Cost" });
+    expect(within(dialog).getByText(/圣骑士形态（16 Cost）/)).toBeVisible();
+    await user.click(within(dialog).getByRole("button", { name: "取消" }));
+    expect(screen.getByText("0 → 12")).toBeVisible();
+    await user.click(costButton);
+    await user.click(screen.getByRole("button", { name: "更改并重新计算" }));
+    expect(invoke).toHaveBeenCalledWith("preview_team_autofill", { projectId: "p1", captureId: "older", confirmations: { forms: { 1: "1:3" }, tiers: {}, rewardTiers: {} } });
+    expect(await screen.findByText("0 → 28")).toBeInTheDocument();
+    expect(screen.getByText("圣骑士 · 16 Cost")).toBeVisible();
+    expect(applied).not.toHaveBeenCalled();
+    expect(screen.getByText("0 → 1.674")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "取消" }));
+    expect(applied).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "队伍操作" }));
+    await user.click(await screen.findByRole("menuitem", { name: "自动补全" }));
+    await user.selectOptions(await screen.findByRole("combobox", { name: "游戏数据" }), "older");
+    await user.click(await screen.findByRole("button", { name: "更改 Cost" }));
+    await user.click(screen.getByRole("button", { name: "更改并重新计算" }));
+    await screen.findByText("0 → 28");
+    await user.click(screen.getByRole("button", { name: "应用补全" }));
+    expect(invoke).toHaveBeenCalledWith("apply_team_autofill", { previewId: "paladin" });
+    expect(applied).toHaveBeenCalledWith(saved);
+  });
+
+  it("opens data capture when the current account has no compatible history", async () => {
+    const user = userEvent.setup();
+    const openCapture = vi.fn();
+    vi.mocked(invoke).mockResolvedValue([]);
+    renderProjectBar({ autofill: { server: "JP", assetRevision: 0, servants: [], craftEssences: [], openCapture, applied: vi.fn() } });
+    await user.click(screen.getByRole("button", { name: "队伍操作" }));
+    await user.click(await screen.findByRole("menuitem", { name: "自动补全" }));
+    expect(await screen.findByText(/没有可用的日服/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "前往数据抓包" }));
+    expect(openCapture).toHaveBeenCalledOnce();
   });
 
   it("disables team settings when no project is active", async () => {

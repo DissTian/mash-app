@@ -17,7 +17,7 @@ impl Runner {
     }
 
     fn capture_unrecognized_critical_chance_screenshot(&mut self) -> AutomationResult<PathBuf> {
-        let dir = unrecognized_critical_chance_screenshot_dir_in_root(&crate::app_data_dir(
+        let dir = unrecognized_critical_chance_screenshot_dir_in_root(&crate::profile_data_dir(
             &self.app_handle,
         ));
         std::fs::create_dir_all(&dir).context("创建暴击率识别截图目录失败")?;
@@ -50,10 +50,20 @@ impl Runner {
                 .advanced_scenes
                 .get(self.battle.current_scene_index)
                 .map(|scene| {
+                    let prepared_turn_count = self
+                        .battle
+                        .advanced_turn_indices
+                        .get(&self.battle.current_scene_index)
+                        .copied()
+                        .unwrap_or_default();
                     advanced_scene_requires_np_recognition(
                         scene,
                         !self.config.grand_servants.is_empty(),
-                        &self.config.grand_card_strategy,
+                        grand_card_strategy_for_attack(
+                            scene,
+                            prepared_turn_count,
+                            &self.config.grand_card_strategy,
+                        ),
                     )
                 })
                 .unwrap_or(!self.config.grand_servants.is_empty());
@@ -246,7 +256,11 @@ impl Runner {
     }
 
     pub(crate) fn handle_attack(&mut self) -> AutomationResult<()> {
-        if !self.ensure_battle_speed_level_two()? {
+        if !battle_step!(
+            self,
+            "battle.speed_check",
+            self.ensure_battle_speed_level_two()
+        )? {
             return Ok(());
         }
 
@@ -323,7 +337,7 @@ impl Runner {
         let party_ids = std::array::from_fn(|index| {
             party_members[index]
                 .as_ref()
-                .map(|member| member.servant_id)
+                .and_then(|member| member.servant_id)
         });
         let party_supports = std::array::from_fn(|index| {
             party_members[index]
@@ -370,7 +384,11 @@ impl Runner {
                         .map(|turn| &turn.critical_strategy)
                         .cloned()
                         .unwrap_or_default();
-                    let (picks, summary) = choose_critical_picks(&cards, &party_members, &strategy);
+                    let (picks, summary) = battle_step!(
+                        self,
+                        "battle.card_decision",
+                        choose_critical_picks(&cards, &party_members, &strategy)
+                    );
                     let selection = match summary.bonus {
                         Some(CriticalBonusType::MightyChain) => "精湛连携 +20% 暴击率",
                         Some(CriticalBonusType::QuickChain) => "迅击连携 +20% 暴击率",
@@ -409,12 +427,16 @@ impl Runner {
                         .map(|turn| &turn.advanced_card_strategy)
                         .cloned()
                         .unwrap_or_default();
-                    let (picks, matched_rule) = choose_ordinary_advanced_picks_with_crit(
-                        &cards,
-                        &nps,
-                        &party_members,
-                        &strategy,
-                        self.config.prefer_higher_critical_chance,
+                    let (picks, matched_rule) = battle_step!(
+                        self,
+                        "battle.card_decision",
+                        choose_ordinary_advanced_picks_with_crit(
+                            &cards,
+                            &nps,
+                            &party_members,
+                            &strategy,
+                            self.config.prefer_higher_critical_chance,
+                        )
                     );
                     if let Some(rule) = matched_rule {
                         self.emit("Attack", &format!("高级模式：命中 {rule}"));
@@ -465,7 +487,7 @@ impl Runner {
                 }
                 switch_requested = true;
             }
-            thread::sleep(SKILL_POLL_INTERVAL);
+            battle_step!(self, "battle.poll_wait", thread::sleep(SKILL_POLL_INTERVAL));
         }
     }
 
@@ -509,19 +531,30 @@ impl Runner {
         );
         // Reading the per-card crit digits costs ~15% of the recognition
         // call, so only request it when something actually consumes the
-        // values: crit logging, crit-aware picking, or an advanced
-        // command-card condition with a minimum crit chance.
-        let read_crit_digits = recognize_critical_chance
+        // values: crit logging, crit-aware picking, an advanced
+        // command-card condition with a minimum crit chance, or a grand
+        // battle turn configured to attack in advanced mode.
+        let include_critical_chance = recognize_critical_chance
             || (self.advanced_mode
                 && self
                     .advanced_scenes
                     .get(self.battle.current_scene_index)
-                    .is_some_and(advanced_scene_requires_crit_chance));
+                    .is_some_and(advanced_scene_requires_crit_chance))
+            || normal_turn_for_current_scene(
+                &self.scenes,
+                self.battle.current_scene_index,
+                self.battle.current_turn_index,
+            )
+            .is_some_and(|turn| turn.attack_mode == AttackMode::Advanced);
         let recognition_settle_delay =
             command_card_recognition_settle_delay(recognize_critical_chance);
         if !recognition_settle_delay.is_zero() {
             self.emit("Attack", "等待 1 秒后识别指令卡暴击率");
-            thread::sleep(recognition_settle_delay);
+            battle_step!(
+                self,
+                "battle.card_settle_wait",
+                thread::sleep(recognition_settle_delay)
+            );
         }
 
         // Start with the expected front line for speed. If owner recognition
@@ -535,6 +568,9 @@ impl Runner {
             command_card_candidate_ids(party_ids)
         };
 
+        let np_detection_mode = self.config.noble_phantasm_detection_mode;
+        let mut await_card_presentation =
+            should_wait_for_command_card_presentation(np_detection_mode);
         let cards = if recognize_command_cards {
             self.emit_attack(
                 &format!("指令卡候选从者: {:?}", candidate_ids),
@@ -555,16 +591,19 @@ impl Runner {
             loop {
                 let used_full_party_candidates =
                     self.battle.command_card_owner_fallback_to_full_party;
-                let cards = match self
-                    .sidecar()
-                    .find_command_cards(
+                let cards = match battle_step!(
+                    self,
+                    "battle.recognize_cards",
+                    self.sidecar().find_command_cards(
                         None,
                         None,
                         &candidate_ids,
                         assets_dir.as_deref(),
-                        read_crit_digits,
+                        std::mem::take(&mut await_card_presentation),
+                        include_critical_chance,
                     )
-                    .recoverable()?
+                )
+                .recoverable()?
                 {
                     Ok(c) => c,
                     Err(err) => {
@@ -577,7 +616,7 @@ impl Runner {
                         return Ok(None);
                     }
                     self.emit("Attack", "指令卡尚未完全出现，等待卡面稳定后重试");
-                    thread::sleep(ACTION_DELAY);
+                    battle_step!(self, "battle.card_settle_wait", thread::sleep(ACTION_DELAY));
                     continue;
                 }
                 if !should_retry_command_card_owner_detection(
@@ -635,14 +674,23 @@ impl Runner {
                     return Ok(None);
                 }
                 self.emit("Attack", "指令卡从者未识别，等待卡面稳定后重试");
-                thread::sleep(ACTION_DELAY);
+                battle_step!(self, "battle.card_settle_wait", thread::sleep(ACTION_DELAY));
             }
         } else {
             let cards = loop {
-                let cards = match self
-                    .sidecar()
-                    .find_command_cards(None, None, &[], None, read_crit_digits)
-                    .recoverable()?
+                let cards = match battle_step!(
+                    self,
+                    "battle.recognize_cards",
+                    self.sidecar().find_command_cards(
+                        None,
+                        None,
+                        &[],
+                        None,
+                        std::mem::take(&mut await_card_presentation),
+                        include_critical_chance,
+                    )
+                )
+                .recoverable()?
                 {
                     Ok(c) => c,
                     Err(err) => {
@@ -657,7 +705,7 @@ impl Runner {
                     return Ok(None);
                 }
                 self.emit("Attack", "指令卡尚未完全出现，等待卡面稳定后重试");
-                thread::sleep(ACTION_DELAY);
+                battle_step!(self, "battle.card_settle_wait", thread::sleep(ACTION_DELAY));
             };
             let message = if self.auto_takeover_for_current_state()
                 || (self.advanced_mode && self.grand_takeover_for_current_attack())
@@ -694,7 +742,6 @@ impl Runner {
                 ),
             }
         }
-        let np_detection_mode = self.config.noble_phantasm_detection_mode;
         let recognize_noble_phantasms = self.current_attack_requires_np_recognition();
         let nps = if !recognize_noble_phantasms {
             self.battle.pre_attack_nps = None;
@@ -702,10 +749,12 @@ impl Runner {
         } else {
             match np_detection_mode {
                 NoblePhantasmDetectionMode::Card => loop {
-                    let mut nps = match self
-                        .sidecar()
-                        .find_noble_phantasms(None, None)
-                        .recoverable()?
+                    let mut nps = match battle_step!(
+                        self,
+                        "battle.recognize_np",
+                        self.sidecar().find_noble_phantasms(None, None)
+                    )
+                    .recoverable()?
                     {
                         Ok(n) => n,
                         Err(err) => {
@@ -723,7 +772,7 @@ impl Runner {
                         return Ok(None);
                     }
                     self.emit("Attack", "宝具卡尚未识别完整，等待卡面稳定后重试");
-                    thread::sleep(ACTION_DELAY);
+                    battle_step!(self, "battle.card_settle_wait", thread::sleep(ACTION_DELAY));
                 },
                 NoblePhantasmDetectionMode::Gauge => {
                     let Some(nps) = self.read_noble_phantasm_gauges("Attack", false)? else {

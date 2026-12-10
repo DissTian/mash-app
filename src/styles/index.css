@@ -25,5 +25,8 @@
 @import "./run-settings/index.css";
 @import "./task-action-button.css";
 @import "./packet-capture.css";
+@import "./friend-point-summon.css";
+@import "./lottery-draw.css";
+@import "./craft-essence-enhancement.css";
 @import "./color-tokens.css";
 @import "./observatory-background.css";

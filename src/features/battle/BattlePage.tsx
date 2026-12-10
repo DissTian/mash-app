@@ -1,7 +1,7 @@
 import { PageHeader } from "../../components/common/PageHeader";
 import { TaskActionButton } from "../../components/common/TaskActionButton";
 import { StopAfterRoundButton } from "../../components/common/StopAfterRoundButton";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import {
   AlertDialog,
   Box,
@@ -10,7 +10,7 @@ import {
   Text,
   TextField,
 } from "@radix-ui/themes";
-import { invoke, listen } from "../../tauri";
+import { invoke } from "../../tauri";
 import {
   MinusIcon,
   PlusIcon,
@@ -32,11 +32,7 @@ import {
   grandClassDefinition,
   validateGrandServants as grandServantsAreValid,
 } from "../advanced/grandClassModel";
-import { isAutomationTerminal, type AutomationStatus } from "../../types/automation";
-import {
-  activeApRecoveryUsage,
-  type BattleRunStatus,
-} from "../../types/battleRunStatus";
+import { activeApRecoveryUsage, isBattleRunActive, type BattleRunStatus } from "../../types/battleRunStatus";
 import { buildProjectRunConfig } from "./projectRunConfig";
 import { ApRecoveryPanel } from "./ApRecoveryPanel";
 import {
@@ -47,13 +43,6 @@ import {
   orderedApRecoveryItems,
   projectApRecoveryLimits,
 } from "./apRecoveryModel";
-
-interface AutomationEvent {
-  state: string;
-  status: AutomationStatus;
-  currentScreen: string;
-  message: string;
-}
 
 interface BattlePageProps {
   projects: Project[];
@@ -149,25 +138,15 @@ export function BattlePage({
   onLogEntry,
   battleRunStatus = null,
 }: BattlePageProps) {
-  const [running, setRunning] = useState(false);
+  const running = isBattleRunActive(battleRunStatus);
   const [rainbowConfirmOpen, setRainbowConfirmOpen] = useState(false);
-  const [stopAfterCurrentRequested, setStopAfterCurrentRequested] = useState(false);
+  const [stopAfterCurrentRun, setStopAfterCurrentRun] = useState<number | null>(null);
+  const activeRunStartedAt = battleRunStatus?.startedAtMs;
+  const stopAfterCurrentRequested = running && stopAfterCurrentRun === activeRunStartedAt;
   const [draft, setDraft] = useState<BattleProjectDraft | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
   const draftRef = useRef<BattleProjectDraft | null>(null);
   const apRecoveryUsage = activeApRecoveryUsage(battleRunStatus);
-
-  useEffect(() => {
-    const unlisten = listen<AutomationEvent>("automation-status", (event) => {
-      if (isAutomationTerminal(event.payload)) {
-        setRunning(false);
-        setStopAfterCurrentRequested(false);
-      }
-    });
-    return () => {
-      unlisten.then((fn) => fn());
-    };
-  }, []);
 
   const selectedProject = projects.find((project) => project.id === activeProjectId) ?? null;
   const projectDraft = useMemo(
@@ -222,8 +201,6 @@ export function BattlePage({
         : projectDraftFromProject(selectedProject);
     const maxMissionRuns =
       latestDraft.repeatMode === "count" ? latestDraft.repeatCount : null;
-    setRunning(true);
-    setStopAfterCurrentRequested(false);
     onAutomationStart?.(maxMissionRuns);
 
     const config = buildProjectRunConfig(selectedProject, {
@@ -236,8 +213,6 @@ export function BattlePage({
     invoke("start_automation", { config }).catch((err) => {
       onLogEntry?.(`启动失败: ${String(err)}`);
       onAutomationStartFailed?.();
-      setRunning(false);
-      setStopAfterCurrentRequested(false);
     });
   }, [
     onAutomationStart,
@@ -260,21 +235,20 @@ export function BattlePage({
   const handleStop = useCallback(() => {
     invoke("stop_automation")
       .then(() => {
-        setRunning(false);
-        setStopAfterCurrentRequested(false);
         onLogEntry?.("已请求停止自动化");
       })
       .catch(console.error);
   }, [onLogEntry]);
 
   const handleStopAfterCurrent = useCallback(() => {
+    if (activeRunStartedAt == null) return;
     invoke("stop_automation_after_current")
       .then(() => {
-        setStopAfterCurrentRequested(true);
+        setStopAfterCurrentRun(activeRunStartedAt);
         onLogEntry?.("已设置：运行完当前轮次后停止");
       })
       .catch(console.error);
-  }, [onLogEntry]);
+  }, [activeRunStartedAt, onLogEntry]);
 
   const handleRepeatModeChange = useCallback(
     (nextMode: BattleRepeatMode) => {
@@ -500,7 +474,7 @@ export function BattlePage({
               <span className="battle-task-action-divider" aria-hidden="true" />
             </>
           )}
-          <TaskActionButton running={running} disabled={!selectedProject} onClick={running ? handleStop : handleStart} />
+          <TaskActionButton running={running} disabled={!running && !selectedProject} onClick={running ? handleStop : handleStart} />
         </Flex>
       </Flex>
 

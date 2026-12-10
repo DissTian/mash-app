@@ -1,5 +1,8 @@
 //! A small persistent index, independent response files and a bounded LRU cache.
-use super::response::{LoginResponse, ResponseState};
+use super::{
+    import::ImportedBody,
+    response::{LoginResponse, ResponseState},
+};
 use crate::storage::{write_bytes_atomic, write_json_atomic};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,7 +14,9 @@ use std::{
 };
 
 mod cache;
+mod sources;
 use cache::RecordCache;
+pub(crate) use sources::AutofillSource;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +24,16 @@ pub(crate) struct CaptureHistoryEntry {
     id: String,
     captured_at: u64,
     serial: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    imported: Option<ImportMetadata>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct ImportMetadata {
+    server: crate::Server,
+    imported_at: u64,
+    login_at: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -26,9 +41,19 @@ pub(crate) struct CaptureHistoryEntry {
 pub(crate) struct CaptureRecord {
     entry: CaptureHistoryEntry,
     response: LoginResponse,
+    #[serde(skip)]
+    inventory: std::sync::OnceLock<Result<Arc<super::AccountInventory>, String>>,
 }
 
 impl CaptureRecord {
+    fn server(&self) -> Option<crate::Server> {
+        self.entry
+            .imported
+            .as_ref()
+            .map(|imported| imported.server)
+            .or_else(|| sources::login_server(self.response.url.as_deref()?))
+    }
+
     pub(crate) fn export_file_name(&self) -> String {
         format!("mash-capture-{}.txt", self.entry.captured_at)
     }
@@ -49,6 +74,7 @@ impl CaptureRecord {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CaptureHistoryState {
+    revision: u64,
     records: Vec<CaptureHistoryEntry>,
     default_record_id: Option<String>,
 }
@@ -57,6 +83,8 @@ pub(crate) struct CaptureHistoryState {
 #[serde(rename_all = "camelCase")]
 struct HistoryIndex {
     version: u8,
+    #[serde(default)]
+    servers: std::collections::HashMap<String, crate::Server>,
     records: Vec<CaptureHistoryEntry>,
     // Commit removals before unlinking payloads. Interrupted cleanup can be retried
     // without rediscovering deleted records during a future startup.
@@ -67,6 +95,7 @@ impl Default for HistoryIndex {
     fn default() -> Self {
         Self {
             version: 1,
+            servers: Default::default(),
             records: Vec::new(),
             pending_deletions: Vec::new(),
         }
@@ -77,6 +106,7 @@ impl Default for HistoryIndex {
 struct Inner {
     loaded: bool,
     index: HistoryIndex,
+    revision: u64,
     // Includes records deleted during this session: polling must not resurrect them.
     seen: HashSet<String>,
     cache: RecordCache,
@@ -158,13 +188,20 @@ impl HistoryStore {
         let mut index = HistoryIndex::default();
         for entry in entries {
             let path = entry.map_err(|error| error.to_string())?.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            let is_history_record = path.extension().and_then(|value| value.to_str())
+                == Some("json")
+                && path
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| uuid::Uuid::parse_str(name).is_ok());
+            if !is_history_record {
                 continue;
             }
             let record = read_record(&path)?;
             if self.path(&record.entry.id)? != path {
                 return Err("抓包记录标识与文件不一致".into());
             }
+            sources::index_server(&mut index, &record);
             index.records.push(record.entry);
         }
         sort_entries(&mut index.records);
@@ -224,12 +261,58 @@ impl HistoryStore {
         if !inner.index.records.contains(&entry) {
             return Err("抓包记录已删除".into());
         }
+        if let Some(cached) = inner.cache.get(id) {
+            return Ok(cached);
+        }
         inner.cache.insert(record.clone());
         Ok(record)
     }
 
+    /// Called from the preview command's blocking worker. The projection lives
+    /// with the bounded raw record and is discarded on eviction or deletion.
+    pub(crate) fn account_inventory(
+        &self,
+        id: &str,
+        server: crate::Server,
+    ) -> Result<Arc<super::AccountInventory>, String> {
+        let record = self.record(id)?;
+        if record.server() != Some(server) {
+            return Err("请选择当前服区的登录抓包".into());
+        }
+        let inventory = record
+            .inventory
+            .get_or_init(|| {
+                super::AccountInventory::parse(&record.response.body, server).map(Arc::new)
+            })
+            .clone()?;
+        if !self
+            .inner
+            .lock()
+            .unwrap()
+            .index
+            .records
+            .iter()
+            .any(|e| e.id == id)
+        {
+            return Err("抓包记录已删除".into());
+        }
+        Ok(inventory)
+    }
+
+    /// Keep a deletion from interleaving with the final project write.
+    pub(crate) fn with_autofill_record<T>(
+        &self, id: &str, write: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let inner = self.inner.lock().map_err(|e| e.to_string())?;
+        if !inner.index.records.iter().any(|e| e.id == id) {
+            return Err("抓包已删除，请切换记录并重新计算".into());
+        }
+        write()
+    }
+
     fn view(&self, inner: &Inner) -> CaptureHistoryState {
         CaptureHistoryState {
+            revision: inner.revision,
             records: inner.index.records.clone(),
             default_record_id: inner.index.records.first().map(|entry| entry.id.clone()),
         }
@@ -240,27 +323,80 @@ impl HistoryStore {
         self.load(&mut inner)?;
         if let Some(response) = &capture.response {
             if !inner.seen.contains(&response.capture_id) {
-                let record = Arc::new(CaptureRecord {
+                let record = CaptureRecord {
                     entry: CaptureHistoryEntry {
                         id: response.capture_id.clone(),
                         captured_at: response.captured_at,
                         serial: capture.serial.clone(),
+                        imported: None,
                     },
                     response: response.clone(),
-                });
-                // Payload first, index second: an interrupted save never exposes
-                // an index entry whose complete response has not been persisted.
-                write_json_atomic(&self.path(&record.entry.id)?, record.as_ref(), "抓包记录")?;
-                let mut index = inner.index.clone();
-                index.records.insert(0, record.entry.clone());
-                sort_entries(&mut index.records);
-                self.save_index(&index)?;
-                inner.index = index;
-                inner.seen.insert(record.entry.id.clone());
-                inner.cache.insert(record.clone());
+                    inventory: Default::default(),
+                };
+                self.save_record(&mut inner, record)?;
             }
         }
         Ok(self.view(&inner))
+    }
+
+    pub(super) fn save_import(
+        &self,
+        id: uuid::Uuid,
+        body: &ImportedBody,
+        server: crate::Server,
+        imported_at: u64,
+    ) -> Result<CaptureHistoryState, String> {
+        let mut inner = self.inner.lock().unwrap();
+        self.load(&mut inner)?;
+        let id = id.to_string();
+        let captured_at = body.login_at.unwrap_or(imported_at);
+        let record = CaptureRecord {
+            entry: CaptureHistoryEntry {
+                id: id.clone(),
+                captured_at,
+                serial: None,
+                imported: Some(ImportMetadata {
+                    server,
+                    imported_at,
+                    login_at: body.login_at,
+                }),
+            },
+            response: LoginResponse {
+                capture_id: id,
+                captured_at,
+                record_id: None,
+                url: None,
+                status_code: None,
+                byte_length: body.body.len(),
+                format: "原始响应".into(),
+                body: body.body.clone(),
+                items: body.items.clone(),
+            },
+            inventory: Default::default(),
+        };
+        self.save_record(&mut inner, record)?;
+        Ok(self.view(&inner))
+    }
+
+    fn save_record(&self, inner: &mut Inner, record: CaptureRecord) -> Result<(), String> {
+        // The index only exposes a record after its entire response was saved.
+        let path = self.path(&record.entry.id)?;
+        write_json_atomic(&path, &record, "抓包记录")?;
+        let mut index = inner.index.clone();
+        sources::index_server(&mut index, &record);
+        index.records.push(record.entry.clone());
+        sort_entries(&mut index.records);
+        if let Err(error) = self.save_index(&index) {
+            if record.entry.imported.is_some() {
+                let _ = fs::remove_file(path);
+            }
+            return Err(error);
+        }
+        inner.index = index;
+        inner.revision += 1;
+        inner.seen.insert(record.entry.id.clone());
+        inner.cache.insert(Arc::new(record));
+        Ok(())
     }
 
     pub(crate) fn delete(&self, id: Option<&str>) -> Result<CaptureHistoryState, String> {
@@ -280,9 +416,11 @@ impl HistoryStore {
             let removed: HashSet<_> = ids.iter().collect();
             let mut index = inner.index.clone();
             index.records.retain(|entry| !removed.contains(&entry.id));
+            index.servers.retain(|id, _| !removed.contains(id));
             index.pending_deletions = ids.clone();
             self.save_index(&index)?;
             inner.index = index;
+            inner.revision += 1;
             for id in &ids {
                 inner.cache.remove(id);
             }

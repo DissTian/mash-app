@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 use unicode_normalization::UnicodeNormalization;
 
 const SCREEN_HOME_CLOSED: &str = "Home";
@@ -539,7 +539,7 @@ pub struct ServantEnhancementRunner {
     touch: Box<dyn TouchBackend>,
     sidecar: Option<SidecarClient>,
     sidecar_cache: Option<Arc<Mutex<Option<SidecarClient>>>>,
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     state: Arc<Mutex<ServantEnhancementRunnerState>>,
     entries: Arc<Mutex<Vec<ServantEnhancementEntryState>>>,
     current_entry_id: Arc<Mutex<Option<String>>>,
@@ -559,7 +559,7 @@ impl ServantEnhancementRunner {
     pub fn new(
         adb: Adb,
         sidecar: SidecarClient,
-        app: tauri::AppHandle,
+        app: crate::ProfileApp,
         state: Arc<Mutex<ServantEnhancementRunnerState>>,
         entries: Arc<Mutex<Vec<ServantEnhancementEntryState>>>,
         current_entry_id: Arc<Mutex<Option<String>>>,
@@ -1635,7 +1635,10 @@ impl ServantEnhancementRunner {
     /// the trace state nor the measurement work.
     #[cfg(any(debug_assertions, feature = "flow-trace"))]
     fn trace_begin(&self, name: impl Into<String>, kind: impl Into<String>) {
-        let state = self.app.state::<Mutex<crate::flow_trace::FlowTrace>>();
+        let state = self
+            .app
+            .global()
+            .state::<Mutex<crate::flow_trace::FlowTrace>>();
         if let Ok(mut trace) = state.inner().lock() {
             if trace.is_enabled() {
                 trace.begin_step(name, kind);
@@ -1649,7 +1652,10 @@ impl ServantEnhancementRunner {
 
     #[cfg(any(debug_assertions, feature = "flow-trace"))]
     fn trace_tool(&self, name: &str, label: impl Into<String>, duration_ms: f64) {
-        let state = self.app.state::<Mutex<crate::flow_trace::FlowTrace>>();
+        let state = self
+            .app
+            .global()
+            .state::<Mutex<crate::flow_trace::FlowTrace>>();
         if let Ok(mut trace) = state.inner().lock() {
             if trace.is_enabled() {
                 trace.record_tool(name, label, duration_ms);
@@ -1675,7 +1681,10 @@ impl ServantEnhancementRunner {
 
     #[cfg(any(debug_assertions, feature = "flow-trace"))]
     fn trace_finish(&self, status: &str) {
-        let state = self.app.state::<Mutex<crate::flow_trace::FlowTrace>>();
+        let state = self
+            .app
+            .global()
+            .state::<Mutex<crate::flow_trace::FlowTrace>>();
         if let Ok(mut trace) = state.inner().lock() {
             if trace.is_enabled() {
                 trace.finish_step(status);
@@ -2135,10 +2144,11 @@ impl ServantEnhancementRunner {
     fn remove_from_store(&self, entry_id: &str) {
         let store = self
             .app
+            .global()
             .state::<Mutex<ServantEnhancementQueueStore>>();
         let mut guard = store.lock().unwrap();
         guard.entries.retain(|entry| entry.id != entry_id);
-        if let Err(err) = guard.save(&self.app) {
+        if let Err(err) = guard.save(self.app.global()) {
             eprintln!("[servant-enhancement] failed to save queue: {err}");
         }
     }

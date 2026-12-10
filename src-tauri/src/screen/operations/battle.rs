@@ -21,22 +21,46 @@ impl SidecarClient {
     /// — pass ``None`` to use the defaults. ``assets_dir`` must contain
     /// ``{servant_id}/card_servant_*.png`` for identification to succeed;
     /// when missing or empty, only suit + slot position are returned.
-    /// ``read_crit_digits`` enables the per-card crit-percentage read, which
-    /// is the single most expensive sub-step after face identification; only
-    /// ask for it when the caller actually consumes crit chances.
+    /// ``include_critical_chance`` enables the per-card crit-percentage read,
+    /// which is the single most expensive sub-step after face identification;
+    /// only ask for it when the caller actually consumes crit chances.
     pub fn find_command_cards(
         &mut self,
         image_path: Option<&Path>,
         card_regions: Option<&[NormRect]>,
         servant_ids: &[u32],
         assets_dir: Option<&Path>,
-        read_crit_digits: bool,
+        await_card_presentation: bool,
+        include_critical_chance: bool,
     ) -> Result<Vec<CommandCardMatch>, CvError> {
+        self.find_command_cards_with_codes(
+            image_path,
+            card_regions,
+            servant_ids,
+            assets_dir,
+            await_card_presentation,
+            include_critical_chance,
+            None,
+        )
+        .map(|result| result.cards)
+    }
+
+    pub(crate) fn find_command_cards_with_codes(
+        &mut self,
+        image_path: Option<&Path>,
+        card_regions: Option<&[NormRect]>,
+        servant_ids: &[u32],
+        assets_dir: Option<&Path>,
+        await_card_presentation: bool,
+        include_critical_chance: bool,
+        command_codes: Option<&CommandCodeTemplates>,
+    ) -> Result<CommandCardRead, CvError> {
         let mut req = request(
             SidecarCommand::FindCommandCards,
             serde_json::json!({
                 "servantIds": servant_ids,
-                "readCritDigits": read_crit_digits,
+                "awaitCardPresentation": await_card_presentation,
+                "includeCriticalChance": include_critical_chance,
             }),
         )?;
         if let Some(regions) = card_regions {
@@ -67,6 +91,10 @@ impl SidecarClient {
                 );
             }
         }
+        if let Some(command_codes) = command_codes {
+            req["commandCodes"] = serde_json::to_value(command_codes)
+                .map_err(|error| format!("invalid command-code templates: {error}"))?;
+        }
         Self::add_image_path(&mut req, image_path);
 
         let resp = self.send_recv(&req)?;
@@ -74,13 +102,8 @@ impl SidecarClient {
             // Sidecar reports a missing frame / bad path here. Surface it.
             return Err(CvError::Other(err.to_string()));
         }
-        let cards = resp
-            .get("cards")
-            .ok_or_else(|| "find_command_cards: response missing 'cards'".to_string())?;
-        Ok(
-            serde_json::from_value::<Vec<CommandCardMatch>>(cards.clone())
-                .map_err(|error| format!("invalid command-card response: {error}"))?,
-        )
+        serde_json::from_value(resp)
+            .map_err(|error| format!("invalid command-card response: {error}").into())
     }
 
     /// Report NP readiness from the bottom gauge percentages. ``np_regions``
@@ -94,8 +117,8 @@ impl SidecarClient {
         self.find_noble_phantasms_with_options(image_path, np_regions, false, false)
     }
 
-    /// Battle-only gauge read. Complete-number regions do not align with the
-    /// Attack card screen, so sequence recognition is explicitly opted in.
+    /// Battle HUD gauge read, using full percentages with a fixed-digit
+    /// fallback. Complete-number regions do not align with the Attack screen.
     pub fn find_battle_noble_phantasms(
         &mut self,
         image_path: Option<&Path>,
@@ -104,8 +127,8 @@ impl SidecarClient {
         self.find_noble_phantasms_with_options(image_path, np_regions, false, true)
     }
 
-    /// Debug variant that also classifies the current turn and all three
-    /// fixed NP-gauge digit positions without changing readiness decisions.
+    /// Return digit and sequence measurements for the debug overlay without
+    /// applying the battle HUD readiness rule to its input.
     pub fn find_noble_phantasms_with_digit_debug(
         &mut self,
         image_path: Option<&Path>,
@@ -116,7 +139,7 @@ impl SidecarClient {
             image_path,
             np_regions,
             include_digit_model_debug,
-            include_digit_model_debug,
+            false,
         )
     }
 

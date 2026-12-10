@@ -251,7 +251,7 @@ pub(super) fn preset_contains_device_input(preset: &PresetSpec) -> bool {
 /// Owns every device/sidecar handle a case may need, connected lazily so a
 /// device-less run only pays for what it actually measures.
 pub(super) struct BenchCtx {
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     sidecar: Arc<Mutex<Option<SidecarClient>>>,
     server: Server,
     serial: Option<String>,
@@ -263,7 +263,7 @@ pub(super) struct BenchCtx {
 
 impl BenchCtx {
     pub(super) fn new(
-        app: tauri::AppHandle,
+        app: crate::ProfileApp,
         sidecar: Arc<Mutex<Option<SidecarClient>>>,
         server: Server,
         serial: Option<String>,

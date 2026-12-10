@@ -1,13 +1,15 @@
 use super::*;
+use crate::profiles::shared_resources::ProfileWork;
 use tauri_plugin_dialog::DialogExt;
 
 /// Load a screenshot from disk and make it the current debug frame, so every
 /// CV tool can be tested without re-opening the in-game screen.
 #[tauri::command]
-pub async fn debug_pick_image(app: tauri::AppHandle) -> Result<Option<DebugCaptureResult>, String> {
+pub async fn debug_pick_image(
+    app: crate::ProfileApp,
+) -> Result<Option<DebugCaptureResult>, String> {
     let picked = app
-        .dialog()
-        .file()
+        .file_dialog()
         .add_filter("图片", &["png", "jpg", "jpeg", "webp"])
         .set_title("载入调试截图")
         .blocking_pick_file();
@@ -30,15 +32,16 @@ pub async fn debug_pick_image(app: tauri::AppHandle) -> Result<Option<DebugCaptu
 
 #[tauri::command]
 pub fn debug_capture(
-    app: tauri::AppHandle,
-    adb_settings_state: tauri::State<'_, Mutex<AdbDeviceSettings>>,
-    server_state: tauri::State<'_, Mutex<Server>>,
-    debug_state: tauri::State<'_, DebugSidecar>,
-    handle_state: tauri::State<'_, Mutex<RunnerHandle>>,
-    enhancement_handle_state: tauri::State<'_, Mutex<EnhancementRunnerHandle>>,
-    ce_enhancement_handle_state: tauri::State<'_, Mutex<CraftEssenceEnhancementRunnerHandle>>,
-    friend_point_summon_handle_state: tauri::State<'_, Mutex<FriendPointSummonRunnerHandle>>,
+    app: crate::ProfileApp,
+    adb_settings_state: crate::ProfileState<Mutex<AdbDeviceSettings>>,
+    server_state: crate::ProfileState<Mutex<Server>>,
+    debug_state: crate::ProfileState<DebugSidecar>,
+    handle_state: crate::ProfileState<Mutex<RunnerHandle>>,
+    enhancement_handle_state: crate::ProfileState<Mutex<EnhancementRunnerHandle>>,
+    ce_enhancement_handle_state: crate::ProfileState<Mutex<CraftEssenceEnhancementRunnerHandle>>,
+    friend_point_summon_handle_state: crate::ProfileState<Mutex<FriendPointSummonRunnerHandle>>,
 ) -> Result<DebugCaptureResult, String> {
+    let _work = app.state::<ProfileWork>().reserve_io()?;
     require_automation_idle(
         &handle_state,
         &enhancement_handle_state,
@@ -113,14 +116,14 @@ pub fn debug_capture(
 
 #[tauri::command]
 pub fn debug_stream_connect(
-    app: tauri::AppHandle,
-    adb_settings_state: tauri::State<'_, Mutex<AdbDeviceSettings>>,
-    server_state: tauri::State<'_, Mutex<Server>>,
-    debug_state: tauri::State<'_, DebugSidecar>,
-    handle_state: tauri::State<'_, Mutex<RunnerHandle>>,
-    enhancement_handle_state: tauri::State<'_, Mutex<EnhancementRunnerHandle>>,
-    ce_enhancement_handle_state: tauri::State<'_, Mutex<CraftEssenceEnhancementRunnerHandle>>,
-    friend_point_summon_handle_state: tauri::State<'_, Mutex<FriendPointSummonRunnerHandle>>,
+    app: crate::ProfileApp,
+    adb_settings_state: crate::ProfileState<Mutex<AdbDeviceSettings>>,
+    server_state: crate::ProfileState<Mutex<Server>>,
+    debug_state: crate::ProfileState<DebugSidecar>,
+    handle_state: crate::ProfileState<Mutex<RunnerHandle>>,
+    enhancement_handle_state: crate::ProfileState<Mutex<EnhancementRunnerHandle>>,
+    ce_enhancement_handle_state: crate::ProfileState<Mutex<CraftEssenceEnhancementRunnerHandle>>,
+    friend_point_summon_handle_state: crate::ProfileState<Mutex<FriendPointSummonRunnerHandle>>,
 ) -> Result<DebugStreamStatus, String> {
     require_automation_idle(
         &handle_state,
@@ -134,8 +137,10 @@ pub fn debug_stream_connect(
 
 #[tauri::command]
 pub fn debug_stream_disconnect(
-    debug_state: tauri::State<'_, DebugSidecar>,
+    app: crate::ProfileApp,
+    debug_state: crate::ProfileState<DebugSidecar>,
 ) -> Result<DebugStreamStatus, String> {
+    let _work = app.state::<ProfileWork>().reserve_io()?;
     {
         let mut guard = debug_state.0.lock().unwrap();
         if let Some(client) = guard.as_mut() {
@@ -149,14 +154,14 @@ pub fn debug_stream_disconnect(
 
 #[tauri::command]
 pub fn debug_stream_frame(
-    app: tauri::AppHandle,
-    adb_settings_state: tauri::State<'_, Mutex<AdbDeviceSettings>>,
-    server_state: tauri::State<'_, Mutex<Server>>,
-    debug_state: tauri::State<'_, DebugSidecar>,
-    handle_state: tauri::State<'_, Mutex<RunnerHandle>>,
-    enhancement_handle_state: tauri::State<'_, Mutex<EnhancementRunnerHandle>>,
-    ce_enhancement_handle_state: tauri::State<'_, Mutex<CraftEssenceEnhancementRunnerHandle>>,
-    friend_point_summon_handle_state: tauri::State<'_, Mutex<FriendPointSummonRunnerHandle>>,
+    app: crate::ProfileApp,
+    adb_settings_state: crate::ProfileState<Mutex<AdbDeviceSettings>>,
+    server_state: crate::ProfileState<Mutex<Server>>,
+    debug_state: crate::ProfileState<DebugSidecar>,
+    handle_state: crate::ProfileState<Mutex<RunnerHandle>>,
+    enhancement_handle_state: crate::ProfileState<Mutex<EnhancementRunnerHandle>>,
+    ce_enhancement_handle_state: crate::ProfileState<Mutex<CraftEssenceEnhancementRunnerHandle>>,
+    friend_point_summon_handle_state: crate::ProfileState<Mutex<FriendPointSummonRunnerHandle>>,
     detect_screen: Option<bool>,
 ) -> Result<DebugStreamFrameResult, String> {
     require_automation_idle(

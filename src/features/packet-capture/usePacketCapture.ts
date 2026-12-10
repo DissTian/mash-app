@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { CaptureAppList, CaptureClientContext, CaptureHistoryState, CaptureRecord, PacketCaptureWorkspace } from "../../types/packetCapture";
+import type { CaptureAuthorizationPrompt, CaptureAppList, CaptureClientContext, CaptureHistoryState, CaptureImportResult, CaptureRecord, PacketCaptureWorkspace } from "../../types/packetCapture";
 import { listen, type UnlistenFn } from "../../tauri";
-import { getPacketCaptureApps, selectPacketCaptureApp, copyPacketCaptureResponse, deletePacketCaptureRecord, exportPacketCaptureResponse, getPacketCaptureWorkspace, selectPacketCaptureRecord, setupPacketCapture, startPacketCapture, stopPacketCapture } from "./packetCaptureApi";
+import { getPacketCaptureAuthorization, submitPacketCaptureApiKey, getPacketCaptureApps, selectPacketCaptureApp, copyPacketCaptureResponse, deletePacketCaptureRecord, exportPacketCaptureResponse, getPacketCaptureWorkspace, selectPacketCaptureRecord, setupPacketCapture, startPacketCapture, stopPacketCapture } from "./packetCaptureApi";
 
 type Operation = "setup" | "start" | "stop" | "delete" | "copy" | "export";
 const pendingMessages: Partial<Record<Operation, string>> = {
@@ -11,7 +11,8 @@ const pendingMessages: Partial<Record<Operation, string>> = {
   export: "正在导出抓包结果…",
 };
 
-export function usePacketCapture() {
+export function usePacketCapture(captureSupported: boolean) {
+  const [authorization, setAuthorization] = useState<CaptureAuthorizationPrompt | null>(null);
   const [clients, setClients] = useState<CaptureAppList | null>(null);
   const [clientOperation, setClientOperation] = useState<"load" | "select" | null>(null);
   const [clientError, setClientError] = useState<string | null>(null);
@@ -20,9 +21,10 @@ export function usePacketCapture() {
   const clientGeneration = useRef(0);
   const clientSnapshot = useRef<CaptureAppList | null>(null);
   const clientContextStale = useRef(false);
-  const clientRefreshPending = useRef(false);
+  const clientRefreshPending = useRef(true);
   const [clientContextVersion, setClientContextVersion] = useState(0);
-  const [workspace, setWorkspace] = useState<PacketCaptureWorkspace | null>(null);
+  const [captureStatus, setCaptureStatus] = useState<PacketCaptureWorkspace["capture"] | null>(null);
+  const [history, setHistory] = useState<CaptureHistoryState | null>(null);
   const [operation, setOperation] = useState<Operation | null>(null);
   const [completedOperationGeneration, setCompletedOperationGeneration] = useState(0);
   const [awaitingCaptureStatus, setAwaitingCaptureStatus] = useState(false);
@@ -44,17 +46,21 @@ export function usePacketCapture() {
   const [detailRetry, setDetailRetry] = useState(0);
   const [detail, setDetail] = useState<{ id: string | null; record: CaptureRecord | null; error: string | null }>({ id: null, record: null, error: null });
 
-  const applyHistory = useCallback((history: CaptureHistoryState) => {
+  const applyHistory = useCallback((snapshot: CaptureHistoryState, preferredId?: string) => {
     const previous = historyIndex.current;
+    // IPC completion order can differ from the backend's history write order.
+    const history = previous && previous.revision >= snapshot.revision ? previous : snapshot;
+    const preferred = history.records.find(entry => entry.id === preferredId)?.id;
     const latest = history.records[0]?.id;
     const newCapture = latest && previous && !previous.records.some(entry => entry.id === latest);
-    if (!previous || newCapture || !history.records.some(entry => entry.id === desiredRecordId.current)) {
-      desiredRecordId.current = history.defaultRecordId;
-      setSelectedId(history.defaultRecordId);
+    if (preferred || !previous || newCapture || !history.records.some(entry => entry.id === desiredRecordId.current)) {
+      desiredRecordId.current = preferred ?? history.defaultRecordId;
+      setSelectedId(desiredRecordId.current);
       setCopied(false);
       setExported(false);
     }
     historyIndex.current = history;
+    setHistory(history);
   }, []);
 
   useEffect(() => {
@@ -85,6 +91,24 @@ export function usePacketCapture() {
   }, []);
 
   useEffect(() => {
+    if (operation !== "start") { setAuthorization(null); return; }
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      try {
+        const prompt = await getPacketCaptureAuthorization();
+        if (!cancelled) setAuthorization(prompt);
+      } catch {
+        // The start operation remains authoritative; a failed status read is retried.
+      } finally {
+        if (!cancelled) timer = setTimeout(() => void refresh(), 500);
+      }
+    };
+    void refresh();
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [operation]);
+
+  useEffect(() => {
     if (operation !== null) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -94,10 +118,10 @@ export function usePacketCapture() {
         if (cancelled) return;
         waitingForCapture.current = next.capture.phase === "waiting";
         applyHistory(next.history);
-        setWorkspace(next);
+        setCaptureStatus(next.capture);
         setAwaitingCaptureStatus(false);
         setReadError(null);
-        if (next.capture.phase === "waiting") timer = setTimeout(() => void refresh(), 1000);
+        if (next.capture.phase === "waiting") timer = setTimeout(() => void refresh(), next.capture.retryAfterMs);
       } catch (error) {
         if (cancelled) return;
         setReadError(String(error));
@@ -139,8 +163,8 @@ export function usePacketCapture() {
     return () => clearTimeout(timer);
   }, [copied, exported]);
 
-  const capturing = workspace?.capture.phase === "waiting";
-  const hasCaptureTask = capturing || (workspace?.capture.phase === "error" && workspace.capture.serial !== null);
+  const capturing = captureStatus?.phase === "waiting";
+  const hasCaptureTask = capturing || (captureStatus?.phase === "error" && captureStatus.serial !== null);
   const perform = async (action: Operation, request: (isCurrent: () => boolean) => Promise<void>) => {
     if (inFlight.current && !(action === "stop" && inFlight.current !== "stop"
       && (inFlight.current === "setup" || inFlight.current === "start" || hasCaptureTask))) return;
@@ -178,12 +202,6 @@ export function usePacketCapture() {
           setCompletedOperationGeneration(generation);
         }
       }
-    }
-  };
-  const updateHistory = (history: CaptureHistoryState) => {
-    if (mounted.current) {
-      applyHistory(history);
-      setWorkspace(previous => previous && { ...previous, history });
     }
   };
   const performWithProgress = (action: "setup" | "start", request: (isCurrent: () => boolean) => Promise<void>) => perform(action, async isCurrent => {
@@ -238,28 +256,28 @@ export function usePacketCapture() {
 
   useEffect(() => {
     // Wait for the old query/operation to release its device lease before reload.
-    if (!clientRefreshPending.current || operation || clientOperation || hasCaptureTask || awaitingCaptureStatus) return;
+    if (!captureSupported || !captureStatus || !clientRefreshPending.current || operation || clientOperation || hasCaptureTask || awaitingCaptureStatus) return;
     clientRefreshPending.current = false;
     void performClientRequest("load", getPacketCaptureApps);
-  }, [clientContextVersion, operation, clientOperation, hasCaptureTask, awaitingCaptureStatus, performClientRequest]);
+  }, [captureSupported, captureStatus, clientContextVersion, operation, clientOperation, hasCaptureTask, awaitingCaptureStatus, performClientRequest]);
 
   const currentClientContext = (): CaptureClientContext | undefined => {
     if (clientContextStale.current) throw new Error("客户端信息已变更，请刷新客户端列表后重试");
     const list = clientSnapshot.current;
     return list ? { serial: list.serial, server: list.server, selectedPackage: list.selectedPackage } : undefined;
   };
-  const captureError = workspace?.capture.phase === "error" ? workspace.capture.message : null;
+  const captureError = captureStatus?.phase === "error" ? captureStatus.message : null;
   const selected = detail.id === selectedId ? detail.record : null;
   const detailError = detail.id === selectedId ? detail.error : null;
-  const initialLoading = workspace === null && readError === null;
+  const initialLoading = history === null && readError === null;
   const recordLoading = selectedId !== null && selected === null && detailError === null;
   return {
-    workspace, clients, clientOperation, clientError, clientBusy: clientOperation !== null, operation, capturing, copied, exported, selectedId, selected, initialLoading, recordLoading, recordError: detailError,
+    history, warnings: captureStatus?.warnings, authorization: operation === "start" ? authorization : null, submitApiKey: submitPacketCaptureApiKey, clients, clientOperation, clientError, clientBusy: clientOperation !== null, operation, capturing, copied, exported, selectedId, selected, initialLoading, recordLoading, recordError: detailError,
     canStop: hasCaptureTask || awaitingCaptureStatus || operation === "setup" || operation === "start" || operation === "stop",
-    navigationLocked: initialLoading || operation !== null || hasCaptureTask || awaitingCaptureStatus,
+    navigationLocked: initialLoading || operation !== null || capturing || awaitingCaptureStatus,
     busy: operation !== null,
     error: error || (operation === null ? detailError || readError || captureError : null),
-    message: ((operation === "setup" || operation === "start") && progressMessage) || (operation && pendingMessages[operation]) || workspace?.capture.message || result,
+    message: ((operation === "setup" || operation === "start") && progressMessage) || (operation && pendingMessages[operation]) || captureStatus?.message || result,
     loadClients: () => performClientRequest("load", getPacketCaptureApps),
     chooseClient: async (packageName: string) => {
       if (!clients) return false;
@@ -292,9 +310,13 @@ export function usePacketCapture() {
       setError(null);
       if (id === selectedId && detailError) setDetailRetry(value => value + 1);
     },
+    acceptImport: ({ history, recordId }: CaptureImportResult) => {
+      applyHistory(history, recordId);
+      setError(null);
+    },
     remove: (id: string | null) => perform("delete", async isCurrent => {
       const history = await deletePacketCaptureRecord(id);
-      if (isCurrent()) updateHistory(history);
+      if (isCurrent()) applyHistory(history);
     }),
     copy: () => perform("copy", async isCurrent => {
       if (!selected || recordLoading) return;

@@ -234,6 +234,7 @@ mod tests {
     fn card(slot: u32, suit: &str) -> CommandCardMatch {
         CommandCardMatch {
             slot,
+            command_code: None,
             x: 0.1 + slot as f64 * 0.1,
             y: 0.7,
             card_region: NormRect {

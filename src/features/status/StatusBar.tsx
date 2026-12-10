@@ -1,5 +1,7 @@
+import type { Update } from "@tauri-apps/plugin-updater";
+import { UpdateLogPanel } from "./UpdateLogPanel";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
-import { Avatar, Box, Flex, Text, Popover, Button, Spinner, Checkbox, IconButton, Dialog, TextField } from "@radix-ui/themes";
+import { Avatar, Box, Flex, Text, Popover, Button, Spinner, Checkbox, IconButton, Dialog, DropdownMenu, TextField } from "@radix-ui/themes";
 import {
   HamburgerMenuIcon,
   Link2Icon,
@@ -9,8 +11,8 @@ import {
   PersonIcon,
   SunIcon,
   Cross1Icon,
-  GearIcon,
   ClockIcon,
+  ReaderIcon,
 } from "@radix-ui/react-icons";
 import { convertFileSrc, invoke, listen } from "../../tauri";
 import type {
@@ -22,7 +24,7 @@ import {
   useServantSkillIcons,
   type SkillIcons,
 } from "../team/useServantSkillIcons";
-import { SERVER_LABELS, type Server } from "../../types/server";
+import { SERVERS, SERVER_LABELS, isServer, type Server } from "../../types/server";
 import type { Servant } from "../../types/servant";
 import type { AppTheme, AppThemePreference } from "../../types/theme";
 import { isAutomationRunning, type AutomationStatus } from "../../types/automation";
@@ -34,6 +36,7 @@ import { BattleRunStatusPanel } from "./BattleRunStatusPanel";
 import { RecognitionDiagnosticActions } from "./RecognitionDiagnosticActions";
 import { EmulatorSelector } from "./EmulatorSelector";
 import { SupportAuthorDialog } from "./SupportAuthorDialog";
+import { ProfileMenu } from "../profiles/ProfileMenu";
 
 type LogLevel = "info" | "warn" | "debug" | "localDebug";
 
@@ -50,24 +53,10 @@ interface AdbDevicePreview {
   selectedMumu: boolean;
 }
 
-interface AdbResetStep {
-  command: string;
-  success: boolean;
-  status: number | null;
-  stdout: string;
-  stderr: string;
-}
-
 interface AdbResetResult {
+  serial: string;
   ok: boolean;
-  steps: AdbResetStep[];
-}
-
-interface AdbResetStatusEvent {
   message: string;
-  step?: AdbResetStep | null;
-  done: boolean;
-  ok?: boolean | null;
 }
 
 interface AutomationStatusEvent {
@@ -592,6 +581,7 @@ interface StatusBarProps {
   theme?: AppTheme;
   themePreference?: AppThemePreference;
   onThemeChange?: (theme: AppThemePreference) => void;
+  onServerChange?: (server: Server) => void;
   operationLogs?: OperationLogEntry[];
   servants?: Servant[];
   operationLogOpen?: boolean;
@@ -600,7 +590,11 @@ interface StatusBarProps {
   battleDailyStatistics?: BattleDailyStatistics | null;
   battleRunStatusOpen?: boolean;
   onBattleRunStatusOpenChange?: (open: boolean) => void;
-  updateAvailable?: boolean;
+  onStopBattle?: () => void;
+  availableUpdate?: Pick<Update, "version" | "currentVersion" | "body"> | null;
+  updateLogOpen?: boolean;
+  onUpdateLogOpenChange?: (open: boolean) => void;
+  updateInstallError?: string | null;
   updateChecking?: boolean;
   updateInstalling?: boolean;
   updateProgressText?: string | null;
@@ -615,6 +609,7 @@ export function StatusBar({
   theme,
   themePreference,
   onThemeChange,
+  onServerChange,
   operationLogs = [],
   servants = [],
   operationLogOpen = false,
@@ -623,7 +618,11 @@ export function StatusBar({
   battleDailyStatistics = null,
   battleRunStatusOpen = false,
   onBattleRunStatusOpenChange,
-  updateAvailable = false,
+  onStopBattle,
+  availableUpdate,
+  updateLogOpen = false,
+  onUpdateLogOpenChange,
+  updateInstallError,
   updateChecking = false,
   updateInstalling = false,
   updateProgressText,
@@ -640,10 +639,12 @@ export function StatusBar({
   const [deviceScanError, setDeviceScanError] = useState<string | null>(null);
   const [devicePreviews, setDevicePreviews] = useState<AdbDevicePreview[]>([]);
   const [selectingSerial, setSelectingSerial] = useState<string | null>(null);
-  const [manualPortOpen, setManualPortOpen] = useState(false);
+  const [manualDeviceOpen, setManualDeviceOpen] = useState(false);
+  const [manualHost, setManualHost] = useState("127.0.0.1");
   const [manualPort, setManualPort] = useState("5555");
-  const [manualPortBusy, setManualPortBusy] = useState(false);
-  const [manualPortError, setManualPortError] = useState<string | null>(null);
+  const [manualDeviceBusy, setManualDeviceBusy] = useState(false);
+  const [manualDeviceError, setManualDeviceError] = useState<string | null>(null);
+  const manualDeviceDismissedRef = useRef(false);
   const [server, setServer] = useState<Server>("JP");
   // The server selector must be locked while the runner is mid-run: the
   // sidecar already pinned templates / OCR for the previous server when
@@ -700,15 +701,18 @@ export function StatusBar({
     [operationLogs, showDebugLogs],
   );
   useEffect(() => {
-    invoke<Server>("get_server").then(setServer).catch(() => {});
-  }, []);
+    invoke<Server>("get_server").then((value) => {
+      setServer(value);
+      onServerChange?.(value);
+    }).catch(() => {});
+  }, [onServerChange]);
 
   const pollAdb = useCallback(() => {
     if (adbPollRef.current) return adbPollRef.current;
     const revision = adbStatusRevisionRef.current;
-    const request = invoke<AdbStatus>("check_adb")
+    const request = invoke<AdbStatus | null>("check_adb")
       .then((nextStatus) => {
-        if (revision === adbStatusRevisionRef.current) setStatus(nextStatus);
+        if (nextStatus && revision === adbStatusRevisionRef.current) setStatus(nextStatus);
       })
       .catch(() => {
         if (revision === adbStatusRevisionRef.current) {
@@ -760,18 +764,13 @@ export function StatusBar({
   }, []);
 
   useEffect(() => {
-    const unlisten = listen<AdbResetStatusEvent>("adb-reset-status", (event) => {
-      const { done, message } = event.payload;
-      onLogEntry?.(message);
-      if (done) {
-        setResettingAdb(false);
-        pollAdb();
-      }
+    const unlisten = listen<string>("adb-reset-status", (event) => {
+      onLogEntry?.(event.payload);
     });
     return () => {
       unlisten.then((fn) => fn());
     };
-  }, [onLogEntry, pollAdb]);
+  }, [onLogEntry]);
 
   const handleConnect = useCallback(() => {
     setChecking(true);
@@ -779,12 +778,11 @@ export function StatusBar({
       .finally(() => setChecking(false));
   }, [pollAdb]);
 
-  const refreshDevicePreviews = useCallback((refresh = false) => {
-    setDeviceDialogOpen(true);
+  const refreshDevicePreviews = useCallback(() => {
     setDeviceScanState("loading");
     setDeviceScanError(null);
     setDevicePreviews([]);
-    invoke<AdbDevicePreview[]>("refresh_adb_devices_with_previews", { refresh })
+    invoke<AdbDevicePreview[]>("refresh_adb_devices_with_previews")
       .then((devices) => {
         setDevicePreviews(devices);
         setDeviceScanState(devices.length > 0 ? "ready" : "empty");
@@ -792,15 +790,13 @@ export function StatusBar({
         if (selected) {
           adbStatusRevisionRef.current += 1;
           setStatus({ connected: true, deviceName: selected.serial });
-        } else {
-          pollAdb();
         }
       })
       .catch((err) => {
         setDeviceScanError(String(err));
         setDeviceScanState("error");
       });
-  }, [pollAdb]);
+  }, []);
 
   const handleSelectDevice = useCallback((serial: string) => {
     setSelectingSerial(serial);
@@ -817,61 +813,52 @@ export function StatusBar({
       .finally(() => setSelectingSerial(null));
   }, []);
 
-  const handleManualAddDevice = useCallback(() => {
-    const port = Number.parseInt(manualPort.trim(), 10);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      setManualPortError("请输入 1-65535 之间的端口号");
-      return;
-    }
-    setManualPortBusy(true);
-    setManualPortError(null);
-    invoke<string>("connect_adb_port", { port })
-      .then(() => {
-        setManualPortOpen(false);
-        refreshDevicePreviews(false);
-      })
-      .catch((err) => setManualPortError(String(err)))
-      .finally(() => setManualPortBusy(false));
-  }, [manualPort, refreshDevicePreviews]);
+  const handleManualDeviceOpenChange = useCallback((open: boolean) => {
+    if (!open) manualDeviceDismissedRef.current = true;
+    setManualDeviceOpen(open);
+  }, []);
 
-  const handleResetAdb = useCallback(() => {
-    setResettingAdb(true);
-    onOperationLogOpenChange?.(true);
-    invoke<AdbResetResult>("reset_bluestacks_adb_connection")
-      .then((result) => {
-        if (result.steps.length === 0) return;
-        result.steps.forEach((step) => {
-          const statusText = step.status == null ? "spawn failed" : `exit ${step.status}`;
-          const output = [step.stdout, step.stderr].filter(Boolean).join(" | ");
-          onLogEntry?.(
-            `${step.success ? "成功" : "失败"}: ${step.command} (${statusText})${
-              output ? ` - ${output}` : ""
-            }`,
-          );
-        });
-        onLogEntry?.(result.ok ? "ADB 链接重置完成" : "ADB 链接重置完成，但存在失败命令");
-        setResettingAdb(false);
-        pollAdb();
+  const handleManualAddDevice = useCallback(() => {
+    if (manualDeviceBusy) return;
+    manualDeviceDismissedRef.current = false;
+    setManualDeviceBusy(true);
+    setManualDeviceError(null);
+    invoke<string>("connect_adb_device", { host: manualHost, port: manualPort })
+      .then(() => {
+        if (manualDeviceDismissedRef.current) return;
+        setManualDeviceOpen(false);
+        refreshDevicePreviews();
       })
       .catch((err) => {
-        onLogEntry?.(`ADB 链接重置失败: ${String(err)}`);
-        setStatus({ connected: false, deviceName: null });
-        setResettingAdb(false);
-      });
+        if (!manualDeviceDismissedRef.current) setManualDeviceError(String(err));
+      })
+      .finally(() => setManualDeviceBusy(false));
+  }, [manualDeviceBusy, manualHost, manualPort, refreshDevicePreviews]);
+
+  const handleResetAdb = useCallback(() => {
+    const revision = adbStatusRevisionRef.current;
+    setResettingAdb(true);
+    onOperationLogOpenChange?.(true);
+    invoke<AdbResetResult>("reset_adb_connection")
+      .then(({ message }) => {
+        onLogEntry?.(message);
+        if (revision === adbStatusRevisionRef.current) pollAdb();
+      })
+      .catch((err) => {
+        onLogEntry?.(`ADB 连接重置失败：${String(err)}`);
+      })
+      .finally(() => setResettingAdb(false));
   }, [onLogEntry, onOperationLogOpenChange, pollAdb]);
 
   const handleServerChange = useCallback((value: string) => {
-    if (value !== "JP" && value !== "CN") return;
-    const next = value as Server;
-    const previous = server;
-    // Optimistic update; revert + log on backend rejection (e.g. the
-    // runner started between this render and the IPC round-trip).
-    setServer(next);
-    invoke("set_server", { value: next }).catch((err) => {
+    if (!isServer(value) || value === server) return;
+    invoke("set_server", { value }).then(() => {
+      setServer(value);
+      onServerChange?.(value);
+    }).catch((err) => {
       console.error("set_server failed", err);
-      setServer(previous);
     });
-  }, [server]);
+  }, [onServerChange, server]);
 
   const handleThemeToggle = useCallback(() => {
     if (!theme || !onThemeChange) return;
@@ -912,10 +899,10 @@ export function StatusBar({
                 size="1"
                 variant="soft"
                 color="gray"
-                disabled={deviceScanState === "loading" || selectingSerial != null || manualPortBusy}
+                disabled={deviceScanState === "loading" || selectingSerial != null || manualDeviceBusy}
                 onClick={() => {
-                  setManualPortOpen(true);
-                  setManualPortError(null);
+                  setManualDeviceOpen(true);
+                  setManualDeviceError(null);
                 }}
               >
                 <Link2Icon width={14} height={14} />
@@ -926,7 +913,7 @@ export function StatusBar({
                 variant="soft"
                 color="gray"
                 disabled={deviceScanState === "loading" || selectingSerial != null}
-                onClick={() => refreshDevicePreviews(true)}
+                onClick={refreshDevicePreviews}
               >
                 {deviceScanState === "loading" ? <Spinner size="1" /> : <Link2Icon width={14} height={14} />}
                 重新扫描
@@ -945,14 +932,14 @@ export function StatusBar({
             <Flex direction="column" align="center" justify="center" gap="3" className="adb-device-dialog-state">
               <DesktopIcon width={28} height={28} style={{ color: "var(--gray-9)" }} />
               <Text size="2" color="gray">未检测到可用 ADB 设备</Text>
-              <Button size="1" variant="soft" onClick={() => refreshDevicePreviews(true)}>重新扫描</Button>
+              <Button size="1" variant="soft" onClick={refreshDevicePreviews}>重新扫描</Button>
             </Flex>
           )}
 
           {deviceScanState === "error" && (
             <Flex direction="column" align="center" justify="center" gap="3" className="adb-device-dialog-state">
               <Text size="2" color="red">{deviceScanError ?? "读取 ADB 设备失败"}</Text>
-              <Button size="1" variant="soft" onClick={() => refreshDevicePreviews(true)}>重新扫描</Button>
+              <Button size="1" variant="soft" onClick={refreshDevicePreviews}>重新扫描</Button>
             </Flex>
           )}
 
@@ -994,42 +981,56 @@ export function StatusBar({
         </Dialog.Content>
       </Dialog.Root>
 
-      <Dialog.Root open={manualPortOpen} onOpenChange={setManualPortOpen}>
-        <Dialog.Content maxWidth="360px" className="adb-manual-port-dialog">
+      <Dialog.Root open={manualDeviceOpen} onOpenChange={handleManualDeviceOpenChange}>
+        <Dialog.Content maxWidth="360px">
           <Dialog.Title>手动添加 ADB 设备</Dialog.Title>
           <Dialog.Description size="2" color="gray">
-            输入 127.0.0.1 的 ADB 端口号。
+            输入设备的 IP 地址或主机名及 ADB 端口。
           </Dialog.Description>
-          <Flex align="center" gap="2" mt="3">
-            <Text size="2" color="gray">127.0.0.1:</Text>
-            <TextField.Root
-              size="2"
-              value={manualPort}
-              inputMode="numeric"
-              pattern="[0-9]*"
-              placeholder="5555"
-              disabled={manualPortBusy}
-              autoFocus
-              onChange={(event) => setManualPort(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") handleManualAddDevice();
-              }}
-            />
-          </Flex>
-          {manualPortError && (
-            <Text size="1" color="red" as="p" mt="2">{manualPortError}</Text>
-          )}
-          <Flex justify="end" gap="2" mt="4">
-            <Dialog.Close>
-              <Button size="2" variant="soft" color="gray" disabled={manualPortBusy}>
-                取消
+          <form onSubmit={(event) => {
+            event.preventDefault();
+            handleManualAddDevice();
+          }}>
+            <Flex gap="2" mt="3">
+              <Flex direction="column" gap="1" flexGrow="1" minWidth="0">
+                <Text as="label" htmlFor="manual-adb-host" size="2">地址</Text>
+                <TextField.Root
+                  id="manual-adb-host"
+                  size="2"
+                  value={manualHost}
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  disabled={manualDeviceBusy}
+                  onChange={(event) => setManualHost(event.target.value)}
+                />
+              </Flex>
+              <Flex direction="column" gap="1" width="88px" flexShrink="0">
+                <Text as="label" htmlFor="manual-adb-port" size="2">端口</Text>
+                <TextField.Root
+                  id="manual-adb-port"
+                  size="2"
+                  value={manualPort}
+                  inputMode="numeric"
+                  disabled={manualDeviceBusy}
+                  onChange={(event) => setManualPort(event.target.value)}
+                />
+              </Flex>
+            </Flex>
+            {manualDeviceError && (
+              <Text size="1" color="red" as="p" mt="2" role="alert">{manualDeviceError}</Text>
+            )}
+            <Flex justify="end" gap="2" mt="4">
+              <Dialog.Close>
+                <Button type="button" size="2" variant="soft" color="gray">
+                  {manualDeviceBusy ? "关闭" : "取消"}
+                </Button>
+              </Dialog.Close>
+              <Button type="submit" size="2" disabled={manualDeviceBusy}>
+                {manualDeviceBusy ? <Spinner size="1" /> : null}
+                添加
               </Button>
-            </Dialog.Close>
-            <Button size="2" disabled={manualPortBusy} onClick={handleManualAddDevice}>
-              {manualPortBusy ? <Spinner size="1" /> : null}
-              添加
-            </Button>
-          </Flex>
+            </Flex>
+          </form>
         </Dialog.Content>
       </Dialog.Root>
 
@@ -1093,25 +1094,22 @@ export function StatusBar({
         <BattleRunStatusPanel
           status={battleRunStatus}
           dailyStatistics={battleDailyStatistics}
+          onStop={onStopBattle}
           onClose={() => onBattleRunStatusOpenChange?.(false)}
+        />
+      )}
+      {availableUpdate && updateLogOpen && (
+        <UpdateLogPanel
+          version={availableUpdate.version}
+          currentVersion={availableUpdate.currentVersion}
+          notes={availableUpdate.body}
+          error={updateInstallError}
+          onClose={() => onUpdateLogOpenChange?.(false)}
         />
       )}
       <Flex className="status-bar" align="center" justify="between">
         <Flex align="center">
-          {onOpenSettings && (
-            <Button
-              type="button"
-              size="1"
-              variant="solid"
-              color="gray"
-              className="status-settings-btn"
-              disabled={navigationDisabled}
-              onClick={onOpenSettings}
-            >
-              <GearIcon width={14} height={14} />
-              <Text size="1">设置</Text>
-            </Button>
-          )}
+          <ProfileMenu onOpenSettings={onOpenSettings} settingsDisabled={navigationDisabled} />
           <Button
             type="button"
             size="1"
@@ -1143,10 +1141,24 @@ export function StatusBar({
                 : ""}
             </Text>
           </Button>
+          {availableUpdate && (
+            <Button
+              type="button"
+              size="1"
+              variant="solid"
+              color="gray"
+              className="status-log-btn"
+              aria-pressed={updateLogOpen}
+              onClick={() => onUpdateLogOpenChange?.(!updateLogOpen)}
+            >
+              <ReaderIcon width={14} height={14} />
+              <Text size="1">更新日志</Text>
+            </Button>
+          )}
         </Flex>
 
         <Flex align="center" justify="end" gap="1">
-          {updateAvailable && (
+          {availableUpdate && (
             <Button
               type="button"
               size="1"
@@ -1212,17 +1224,29 @@ export function StatusBar({
               </Text>
             </Button>
           )}
-          <Button
-            type="button"
-            size="1"
-            variant="solid"
-            color="gray"
-            className="status-server-btn"
-            disabled={runnerRunning}
-            onClick={() => handleServerChange(server === "JP" ? "CN" : "JP")}
-          >
-            <Text size="1">{SERVER_LABELS[server]}</Text>
-          </Button>
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger>
+              <Button
+                type="button"
+                size="1"
+                variant="solid"
+                color="gray"
+                className="status-server-btn"
+                disabled={runnerRunning}
+              >
+                <Text size="1">{SERVER_LABELS[server]}</Text>
+              </Button>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Content>
+              <DropdownMenu.RadioGroup value={server} onValueChange={handleServerChange}>
+                {SERVERS.map((option) => (
+                  <DropdownMenu.RadioItem key={option} value={option}>
+                    {SERVER_LABELS[option]}
+                  </DropdownMenu.RadioItem>
+                ))}
+              </DropdownMenu.RadioGroup>
+            </DropdownMenu.Content>
+          </DropdownMenu.Root>
           <Popover.Root>
             <Popover.Trigger>
               <Button type="button" size="1" variant="solid" color="gray" className="status-trigger">
@@ -1240,7 +1264,10 @@ export function StatusBar({
                   size="1"
                   variant="soft"
                   disabled={deviceScanState === "loading"}
-                  onClick={() => refreshDevicePreviews(false)}
+                  onClick={() => {
+                    setDeviceDialogOpen(true);
+                    refreshDevicePreviews();
+                  }}
                 >
                   {deviceScanState === "loading" ? <Spinner size="1" /> : <DesktopIcon width={14} height={14} />}
                   选择设备

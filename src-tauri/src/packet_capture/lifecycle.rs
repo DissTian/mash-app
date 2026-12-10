@@ -3,17 +3,24 @@ use crate::device_operation::{DeviceOperation, DeviceOperationCoordinator};
 use crate::runner::LogLevel;
 use std::path::Path;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopIntent {
+    Manual,
+    Shutdown,
+}
+
 pub(crate) fn stop_task(
     adb_path: &Path,
     coordinator: &DeviceOperationCoordinator,
     responses: &ResponseStore,
+    intent: StopIntent,
     log: &mut dyn FnMut(LogLevel, &str),
 ) -> Result<(), String> {
     stop_using(
         coordinator,
         responses,
-        &mut |serial| super::stop::stop_interrupted_capture(adb_path, serial),
-        &mut || responses.stop(adb_path),
+        &mut |serial| super::stop::force_stop_reqable(adb_path, serial),
+        &mut || responses.stop(adb_path, intent),
         log,
     )
 }
@@ -31,7 +38,7 @@ fn stop_using(
         if let Some((operation, cancellation)) = interrupted {
             if let Some(serial) = cancellation.device() {
                 if let Err(error) = stop_interrupted(&serial) {
-                    responses.mark_stop_failed(&serial, &error);
+                    responses.mark_stop_failed(&serial, &error, Some(cancellation));
                     return Err(error);
                 }
             }
@@ -48,7 +55,7 @@ fn stop_using(
             Ok(message)
         } else if let Some(serial) = responses.interrupted_stop_target() {
             if let Err(error) = stop_interrupted(&serial) {
-                responses.mark_stop_failed(&serial, &error);
+                responses.mark_stop_failed(&serial, &error, None);
                 return Err(error);
             }
             responses.mark_stopped("抓包已停止");

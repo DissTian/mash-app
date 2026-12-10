@@ -1,11 +1,14 @@
+import type { ThresholdKey } from "./features/settings/recognitionSettingsModel";
 import { commandEditorDevBridge } from "./commandEditorDevMock";
 import { createInitialProjectSlots } from "./features/team/projectSlots";
 import type { AdvancedBattleScene, BattleScene } from "./types/command";
 import type { CraftEssence } from "./types/craftEssence";
-import type { Project, ProjectCatalog } from "./types/project";
+import type { ExportableConfigs } from "./types/dataManagement";
 import type { AutoBattleProfile, AutoBattleStrategy } from "./types/autoBattle";
+import type { OwnedGrandSlotChange, Project, ProjectCatalog } from "./types/project";
 import type { Servant } from "./types/servant";
-import type { Server } from "./types/server";
+import { isServer, type Server } from "./types/server";
+import type { Profile } from "./types/profile";
 import type { TouchControlMode } from "./types/deviceControl";
 import type { DeviceResolutionStatus } from "./types/deviceResolution";
 import { isAppColorTheme, type AppColorTheme } from "./types/theme";
@@ -85,13 +88,17 @@ const servants: Servant[] = [
   },
 ];
 
+const altriaBondCe: CraftEssence = { id: 191, rarity: 4, category: "bond", name: "星之王冠" };
 const craftEssences: CraftEssence[] = [
   { id: 1001, rarity: 5, category: "normal", name: "万华镜" },
   { id: 1002, rarity: 5, category: "normal", name: "黑之圣杯" },
   { id: 1003, rarity: 5, category: "manaExchange", name: "迦勒底午餐时光" },
   { id: 1004, rarity: 4, category: "normal", name: "虚数魔术" },
+  altriaBondCe,
 ];
 
+const defaultAdbSerial = "127.0.0.1:5555";
+const connectedAdbSerials = new Set([defaultAdbSerial]);
 let selectedAdbSerial: string | null = null;
 let deviceResolutionOverridden = true;
 
@@ -102,6 +109,7 @@ function deviceResolutionStatus(): DeviceResolutionStatus {
   return { serial: selectedAdbSerial, displayId: 0, physicalSize, overrideSize, effectiveSize: overrideSize ?? physicalSize };
 }
 let server: Server = "JP";
+const profiles: Profile[] = [{ id: "preview-profile", name: "默认配置", server }];
 let mysticCodeGender: "female" | "male" = "female";
 let homeMasterFigureId = 470;
 let supportCeThreshold = 0.7;
@@ -214,12 +222,13 @@ function clone<T>(value: T): T {
   return structuredClone(value);
 }
 
-function createProject(name: string, advancedMode = false): Project {
+function createProject(name: string, advancedMode = false, grandClass = "saber"): Project {
   const id = `dev-project-${nextProjectNumber++}`;
   return {
     id,
     name,
     advancedMode,
+    grandClass,
     supportServantId: null,
     supportServantVariantKey: null,
     supportGrandMode: advancedMode,
@@ -311,15 +320,17 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
       return clone(servants) as T;
     case "get_craft_essences":
       return clone(craftEssences) as T;
-    case "get_craft_essence_picker_data":
+    case "get_craft_essence_picker_data": {
+      const bondCe = args.servantId === 2 ? altriaBondCe : null;
       return {
-        craftEssences: args.grandBondOnly ? [] : clone(craftEssences),
+        craftEssences: clone(args.grandBondOnly ? (bondCe ? [bondCe] : []) : craftEssences),
         recommendedIds: args.grandBondOnly ? [] : [1003],
         bonusDetails: { 1003: [{ text: "牵绊点数增加10%" }] },
-        emptyReason: args.grandBondOnly
+        emptyReason: args.grandBondOnly && !bondCe
           ? args.servantId == null ? "请先选择冠位从者" : "未找到该从者的牵绊礼装数据"
           : null,
       } as T;
+    }
     case "get_team_verification":
       return null as T;
     case "get_mystic_codes":
@@ -470,8 +481,32 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     case "get_grand_class_definitions":
       return [
         { id: "saber", label: "剑阶冠位", servantClass: "Saber", roles: [{ role: "main", label: "主", required: true }, { role: "deputy", label: "副", required: false }], cardPriorityEnabled: true, autoOrderChangeRoles: ["main"], validationMessage: "戴冠战需要选择 1 到 2 名冠位从者" },
+        {
+          id: "archer",
+          label: "弓阶冠位",
+          servantClass: "Archer",
+          roles: [
+            { role: "main", label: "主", required: true },
+            { role: "deputy", label: "副", required: false },
+          ],
+          cardPriorityEnabled: false,
+          autoOrderChangeRoles: ["main"],
+          validationMessage: "弓阶戴冠战需要选择主冠位，副冠位可选",
+        },
         { id: "lancer", label: "枪阶冠位", servantClass: "Lancer", roles: [{ role: "single", label: "单体", required: true }, { role: "aoe", label: "光炮", required: true }], cardPriorityEnabled: false, autoOrderChangeRoles: ["single", "aoe"], validationMessage: "枪阶戴冠战需要分别选择单体和光炮从者" },
         { id: "rider", label: "骑阶冠位", servantClass: "Rider", roles: [{ role: "main", label: "主", required: true }, { role: "deputy", label: "副", required: false }], cardPriorityEnabled: false, autoOrderChangeRoles: ["main"], validationMessage: "骑阶戴冠战需要选择 1 到 2 名冠位从者" },
+        {
+          id: "caster",
+          label: "术阶冠位",
+          servantClass: "Caster",
+          roles: [
+            { role: "main", label: "主", required: true },
+            { role: "deputy", label: "副", required: false },
+          ],
+          cardPriorityEnabled: false,
+          autoOrderChangeRoles: ["main"],
+          validationMessage: "术阶戴冠战需要选择主冠位，副冠位可选",
+        },
         { id: "berserker", label: "狂阶冠位", servantClass: "Berserker", roles: [{ role: "main", label: "主", required: true }, { role: "deputy", label: "副", required: false }], cardPriorityEnabled: true, autoOrderChangeRoles: ["main"], validationMessage: "戴冠战需要选择 1 到 2 名冠位从者" },
         { id: "extra1Fire", label: "Extra1 · 火", servantClass: "Extra1", selectionGroup: "extra1", selectionGroupLabel: "额外职阶 Ⅰ 冠位", selectionOptionLabel: "火", roles: [{ role: "main", label: "主", required: true }, { role: "deputy", label: "副", required: false }], cardPriorityEnabled: false, autoOrderChangeRoles: ["main"], validationMessage: "Extra1 · 火戴冠战需要选择主冠位，副冠位可选" },
         { id: "extra1Earth", label: "Extra1 · 地", servantClass: "Extra1", selectionGroup: "extra1", selectionGroupLabel: "额外职阶 Ⅰ 冠位", selectionOptionLabel: "地", roles: [{ role: "aoe", label: "光炮", required: true }, { role: "single", label: "单体", required: false }], cardPriorityEnabled: false, autoOrderChangeRoles: ["aoe", "single"], validationMessage: "Extra1 · 地戴冠战需要选择光炮从者，单体从者可选" },
@@ -549,7 +584,8 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
       }
       const project = createProject(
         String(args.name ?? `模拟队伍 ${nextProjectNumber}`),
-        args.advancedMode === true
+        args.advancedMode === true,
+        typeof args.grandClass === "string" ? args.grandClass : undefined,
       );
       projects = [...projects, project];
       insertProjectIntoCatalog(project.id, groupId);
@@ -582,8 +618,43 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
       return clone(project) as T;
     }
     case "update_project": {
-      const project = args.project as Project;
+      const project = clone(args.project as Project);
+      const previous = projects.find((item) => item.id === project.id);
+      for (const slot of project.slots) {
+        if (slot.type !== "servant") continue;
+        const old = previous?.slots.find((item) => item.id === slot.id && item.servantId === slot.servantId);
+        slot.ownedGrandMode = old?.ownedGrandMode;
+        slot.ownedGrandBondCraftEssenceId = old?.ownedGrandBondCraftEssenceId;
+        slot.ownedGrandCraftEssenceId = old?.ownedGrandCraftEssenceId;
+      }
       projects = projects.map((item) => (item.id === project.id ? clone(project) : item));
+      return clone(project) as T;
+    }
+    case "update_owned_grand_slot": {
+      const project = projects.find((item) => item.id === args.projectId);
+      const slot = project?.slots.find((item) =>
+        item.id === args.slotId && item.type === "servant" && item.servantId === args.servantId,
+      );
+      if (!project || !slot) throw new Error("从者已更换，请重新打开编队设置");
+      const change = args.change as OwnedGrandSlotChange;
+      if (change.type === "mode") slot.ownedGrandMode = change.enabled;
+      else if (change.type === "bondCraftEssence") slot.ownedGrandBondCraftEssenceId = change.craftEssenceId;
+      else slot.ownedGrandCraftEssenceId = change.craftEssenceId;
+      return clone(project) as T;
+    }
+    case "get_project_recognition_settings": {
+      const project = projects.find((item) => item.id === args.projectId);
+      if (!project) throw new Error(`project not found: ${args.projectId}`);
+      return { ...recognitionSettings(), ...project.recognitionSettings } as T;
+    }
+    case "set_project_recognition_threshold": {
+      const project = projects.find((item) => item.id === args.projectId);
+      if (!project) throw new Error(`project not found: ${args.projectId}`);
+      const key = args.key as ThresholdKey;
+      const settings = { ...project.recognitionSettings };
+      if (args.value == null) delete settings[key];
+      else settings[key] = Number(args.value);
+      project.recognitionSettings = Object.keys(settings).length ? settings : null;
       return clone(project) as T;
     }
     case "delete_project":
@@ -609,13 +680,45 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
       );
       return null as T;
     case "list_exportable_configs":
-      return projects.map((project) => ({
-        id: project.id,
-        name: project.name,
-        advancedMode: project.advancedMode === true,
-        battleSceneCount: battleScenesByProject.get(project.id)?.length ?? 0,
-        advancedBattleSceneCount: advancedBattleScenesByProject.get(project.id)?.length ?? 0,
-      })) as T;
+      {
+        const configsById = new Map(
+          projects.map((project) => [
+            project.id,
+            {
+              id: project.id,
+              name: project.name,
+              advancedMode: project.advancedMode === true,
+              battleSceneCount: battleScenesByProject.get(project.id)?.length ?? 0,
+              advancedBattleSceneCount:
+                advancedBattleScenesByProject.get(project.id)?.length ?? 0,
+            },
+          ]),
+        );
+        const sections: ExportableConfigs["sections"] = [
+          {
+            groupId: null,
+            name: "未分组",
+            configs: projectCatalog.ungroupedProjectIds.flatMap((id) => {
+              const config = configsById.get(id);
+              if (!config) return [];
+              configsById.delete(id);
+              return [config];
+            }),
+          },
+          ...projectCatalog.groups.map((group) => ({
+            groupId: group.id,
+            name: group.name,
+            configs: group.projectIds.flatMap((id) => {
+              const config = configsById.get(id);
+              if (!config) return [];
+              configsById.delete(id);
+              return [config];
+            }),
+          })),
+        ];
+        sections[0].configs.push(...configsById.values());
+        return { sections, catalogWarning: null } as T;
+      }
     case "export_configs":
       return {
         filePath: "/tmp/mash-config-dev.mashconfig.zip",
@@ -642,6 +745,12 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
       return { importedProjects: [] } as T;
     case "check_adb":
       return { connected: selectedAdbSerial != null, deviceName: selectedAdbSerial } as T;
+    case "check_application_update":
+      return null as T;
+    case "get_packet_capture_authorization":
+      return null as T;
+    case "submit_packet_capture_api_key":
+      return undefined as T;
     case "get_packet_capture_apps":
     case "select_packet_capture_app":
     case "install_capture_certificate":
@@ -650,16 +759,19 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     case "stop_packet_capture":
     case "start_packet_capture":
       throw new Error("请在 Mash 桌面端连接设备后执行此操作");
+    case "list_team_autofill_sources":
+      return [] as T;
     case "get_packet_capture_workspace":
-      return { capture: { phase: "idle", serial: null, message: "" }, history: { records: [], defaultRecordId: null } } satisfies PacketCaptureWorkspace as T;
+      return { capture: { phase: "idle", serial: null, message: "", warnings: [], retryAfterMs: 1000 }, history: { revision: 0, records: [], defaultRecordId: null } } satisfies PacketCaptureWorkspace as T;
+    case "begin_packet_capture_import":
+    case "preview_packet_capture_import":
+      throw new Error("请在 Mash 桌面端导入登录响应");
     case "select_packet_capture_record":
       throw new Error("抓包记录不存在");
     case "delete_packet_capture_record":
-      return { records: [], defaultRecordId: null } satisfies CaptureHistoryState as T;
+      return { revision: 0, records: [], defaultRecordId: null } satisfies CaptureHistoryState as T;
     case "copy_packet_capture_response":
       throw new Error("暂无可复制的抓包结果");
-    case "get_packet_capture_response":
-      return { phase: "idle", serial: null, message: "", response: null } as T;
     case "get_device_resolution":
       return deviceResolutionStatus() as T;
     case "reset_device_resolution": {
@@ -671,77 +783,99 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     case "get_selected_adb_device":
       return selectedAdbSerial as T;
     case "refresh_adb_devices_with_previews":
-      if (selectedAdbSerial == null) selectedAdbSerial = "127.0.0.1:5555";
-      return [
-        {
-          serial: "127.0.0.1:5555",
-          description: "product:bluestacks model:dev",
-          previewPath: "/tmp/mash-dev-adb-preview.png",
-          selected: selectedAdbSerial === "127.0.0.1:5555",
-        },
-      ] as T;
+      if (selectedAdbSerial == null && connectedAdbSerials.has(defaultAdbSerial)) {
+        selectedAdbSerial = defaultAdbSerial;
+      }
+      return Array.from(connectedAdbSerials, (serial) => ({
+        serial,
+        description: serial === defaultAdbSerial ? "product:bluestacks model:dev" : "",
+        previewPath: "/tmp/mash-dev-adb-preview.png",
+        selected: selectedAdbSerial === serial,
+      })) as T;
     case "select_adb_device":
       selectedAdbSerial = String(args.serial);
       return { connected: true, deviceName: selectedAdbSerial } as T;
-    case "connect_adb_port":
-      selectedAdbSerial = `127.0.0.1:${Number(args.port)}`;
-      return selectedAdbSerial as T;
-    case "reset_bluestacks_adb_connection":
+    case "connect_adb_device": {
+      const host = String(args.host).trim();
+      const portText = String(args.port).trim();
+      const port = Number(portText);
+      if (!/^\+?[0-9]+$/.test(portText) || port < 1 || port > 65535) {
+        throw new Error("请输入 1-65535 之间的端口号");
+      }
+
+      const address = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+      const invalidHost = "请输入设备的 IP 地址或主机名，端口号请单独填写";
+      if (!address || /[[\]/\\@?#\p{White_Space}\p{Cc}]/u.test(address)) {
+        throw new Error(invalidHost);
+      }
+      const isIpv6 = address.includes(":");
+      if (isIpv6) {
+        const [ip] = address.split("%", 1);
+        if (!URL.canParse(`http://[${ip}]/`)) throw new Error(invalidHost);
+      } else if (host !== address) {
+        throw new Error(invalidHost);
+      }
+      const serial = `${isIpv6 ? `[${address}]` : address}:${port}`;
+      connectedAdbSerials.add(serial);
+      return serial as T;
+    }
+    case "reset_adb_connection": {
+      if (selectedAdbSerial == null) throw new Error("请先在状态栏选择或连接 ADB 设备");
+      const serial = selectedAdbSerial;
+      const ok = connectedAdbSerials.has(serial);
       return {
-        ok: true,
-        steps: [
-          {
-            command: "adb disconnect 127.0.0.1:5555",
-            success: true,
-            status: 0,
-            stdout: "disconnected 127.0.0.1:5555",
-            stderr: "",
-          },
-          {
-            command: "adb kill-server",
-            success: true,
-            status: 0,
-            stdout: "",
-            stderr: "",
-          },
-          {
-            command: "adb start-server",
-            success: true,
-            status: 0,
-            stdout: "",
-            stderr: "",
-          },
-          {
-            command: "adb connect 127.0.0.1:5555",
-            success: true,
-            status: 0,
-            stdout: "connected to 127.0.0.1:5555",
-            stderr: "",
-          },
-          {
-            command: "adb devices -l",
-            success: true,
-            status: 0,
-            stdout: "List of devices attached\n127.0.0.1:5555 device",
-            stderr: "",
-          },
-          {
-            command: "adb -s 127.0.0.1:5555 shell echo ok",
-            success: true,
-            status: 0,
-            stdout: "ok",
-            stderr: "",
-          },
-        ],
+        serial,
+        ok,
+        message: ok
+          ? `ADB 连接已恢复：${serial}`
+          : `ADB 连接未恢复：${serial}。请检查设备连接后重试，或重新选择设备`,
       } as T;
+    }
     case "get_use_bluestack":
       return false as T;
+    case "begin_application_update":
+    case "finish_application_update":
+    case "save_debug_page_preferences":
+      return null as T;
+    case "load_debug_page_preferences":
+      return { saved: null, useLegacyPreferences: false } as T;
     case "set_use_bluestack":
       return null as T;
+    case "current_profile":
+      return { ...profiles[0], server } as T;
+    case "list_profiles":
+      return [{ ...profiles[0], server }, ...profiles.slice(1)] as T;
+    case "create_profile": {
+      const name = String(args.name ?? "").trim();
+      if (!name) throw new Error("请输入账号配置名称");
+      if (profiles.some((profile) => profile.name === name)) throw new Error("已存在同名账号配置");
+      const created: Profile = { id: crypto.randomUUID(), name, server: args.server as Server };
+      profiles.push(created);
+      return created as T;
+    }
+    case "rename_profile": {
+      const profile = profiles.find((entry) => entry.id === args.id);
+      if (!profile) throw new Error("找不到该账号配置");
+      const name = String(args.name ?? "").trim();
+      if (!name) throw new Error("请输入账号配置名称");
+      if (profiles.some((entry) => entry.id !== profile.id && entry.name === name)) throw new Error("已存在同名账号配置");
+      profile.name = name;
+      return { ...profile } as T;
+    }
+    case "delete_profile": {
+      const index = profiles.findIndex((entry) => entry.id === args.id);
+      if (index < 0) throw new Error("找不到该账号配置");
+      if (index === 0) throw new Error("请先关闭该账号窗口，再删除配置");
+      if (profiles[index].name !== args.confirmation) throw new Error("输入的名称与当前账号配置不一致");
+      profiles.splice(index, 1);
+      return null as T;
+    }
+    case "open_profile":
+      throw new Error("请在 Mash 桌面版打开账号窗口");
     case "get_server":
       return server as T;
     case "set_server":
-      if (args.value === "JP" || args.value === "CN") {
+      if (isServer(args.value)) {
         server = args.value;
       }
       return null as T;
@@ -934,6 +1068,7 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
       } as T;
     case "start_automation":
     case "start_rank_up_quest_automation":
+    case "start_interlude_automation":
     case "stop_automation":
     case "stop_automation_after_current":
     case "start_enhancement_automation":
@@ -944,6 +1079,7 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     case "debug_reload_sidecar":
       return null as T;
     case "capture_rank_up_quest_page":
+    case "capture_interlude_page":
       return {
         captureId: "dev-rank-up-capture",
         imagePath: "/dev/rank-up-quest.png",

@@ -10,7 +10,9 @@ use crate::adb;
 use crate::battle_statistics::BattleRunRecorder;
 use crate::commands::catalog::load_enhancement_target;
 use crate::commands::debug;
-use crate::commands::projects::{load_advanced_battle_scenes, load_battle_scenes, read_projects};
+use crate::commands::projects::{
+    load_advanced_battle_scenes, load_battle_scenes, read_config_snapshot, read_projects,
+};
 use crate::commands::rank_up_quest::{apply_rank_up_quest_workflow, RankUpQuestCaptureState};
 use crate::commands::runtime::{
     resolve_ce_assets_dir, resolve_mystic_code_assets_dir, resolve_scrcpy_jar,
@@ -39,18 +41,18 @@ use crate::friend_point_summon_runner::{
 };
 use crate::models::ProjectRecognitionSettings;
 use crate::operation_log::{self, DebugSource};
-use crate::paths::{AppUiSettings, MysticCodeGender};
 use crate::runner::{
     build_team_check_targets, grand_strategy, runner_lifecycle_transition, AutomationEvent,
-    LogLevel, RankUpQuestStartRequest, RunConfig, Runner, RunnerHandle, RunnerLifecycleEvent,
-    RunnerState, TeamVerificationControl, TeamVerificationDecision, TeamVerificationReport,
+    BattleRunHandle, LogLevel, RankUpQuestStartRequest, RunConfig, Runner, RunnerHandle,
+    RunnerLifecycleEvent, RunnerState, TeamCheckPlan, TeamVerificationControl,
+    TeamVerificationDecision, TeamVerificationReport,
 };
 use crate::screen;
-use crate::server::{Server, STREAM_BIT_RATE, STREAM_MAX_FPS, STREAM_MAX_SIZE};
+use crate::server::Server;
 use crate::{resolve_cv_config_paths, resolve_template_dirs};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use tauri::{Emitter, Manager};
 
 struct BattleRunFinishGuard {
     recorder: Option<BattleRunRecorder>,
@@ -67,7 +69,7 @@ impl Drop for BattleRunFinishGuard {
 }
 
 pub(crate) fn spawn_configured_sidecar(
-    app: &tauri::AppHandle,
+    app: &crate::ProfileApp,
     server: Server,
 ) -> Result<screen::SidecarClient, String> {
     let template_dirs = resolve_template_dirs(app, server);
@@ -76,7 +78,7 @@ pub(crate) fn spawn_configured_sidecar(
 }
 
 fn take_or_spawn_sidecar(
-    app: &tauri::AppHandle,
+    app: &crate::ProfileApp,
     shared_sidecar: &debug::DebugSidecar,
     server: Server,
 ) -> Result<screen::SidecarClient, String> {
@@ -118,7 +120,7 @@ fn stream_mapping_debug_message(
 }
 
 fn emit_stream_mapping_debug(
-    app: &tauri::AppHandle,
+    app: &crate::ProfileApp,
     scope: &str,
     input_size: (u32, u32),
     stream_size: (u32, u32),
@@ -130,21 +132,13 @@ fn emit_stream_mapping_debug(
     operation_log::emit_debug(app, DebugSource::App, message);
 }
 
-fn resolve_mystic_code_item_template(
-    app: &tauri::AppHandle,
-    config: &RunConfig,
-    gender: MysticCodeGender,
-) -> Option<std::path::PathBuf> {
-    let id = config.mystic_code_id?;
-    let assets_dir = resolve_mystic_code_assets_dir(app)?;
-    let gender_name = match gender {
-        crate::paths::MysticCodeGender::Female => "female",
-        crate::paths::MysticCodeGender::Male => "male",
-    };
-    let path = assets_dir
-        .join(id.to_string())
-        .join(format!("item-{gender_name}.png"));
-    path.is_file().then_some(path)
+fn mystic_code_item_templates(assets_dir: &Path, id: u32) -> Vec<PathBuf> {
+    let code_dir = assets_dir.join(id.to_string());
+    ["item-female.png", "item-male.png"]
+        .into_iter()
+        .map(|name| code_dir.join(name))
+        .filter(|path| path.is_file())
+        .collect()
 }
 
 const ADB_RESET_USER_MESSAGE: &str =
@@ -159,7 +153,7 @@ fn scrcpy_stream_start_user_message(error: &str) -> Option<&'static str> {
 }
 
 fn emit_automation_status(
-    app: &tauri::AppHandle,
+    app: &crate::ProfileApp,
     state: &Arc<Mutex<RunnerState>>,
     screen: &str,
     message: &str,
@@ -168,7 +162,7 @@ fn emit_automation_status(
 }
 
 fn emit_automation_status_with_level(
-    app: &tauri::AppHandle,
+    app: &crate::ProfileApp,
     state: &Arc<Mutex<RunnerState>>,
     screen: &str,
     message: &str,
@@ -201,7 +195,7 @@ fn apply_runner_lifecycle_event(state: &Arc<Mutex<RunnerState>>, event: RunnerLi
     }
 }
 
-fn fail_automation_start(app: &tauri::AppHandle, state: &Arc<Mutex<RunnerState>>, message: String) {
+fn fail_automation_start(app: &crate::ProfileApp, state: &Arc<Mutex<RunnerState>>, message: String) {
     apply_runner_lifecycle_event(
         state,
         RunnerLifecycleEvent::Failed {
@@ -211,7 +205,7 @@ fn fail_automation_start(app: &tauri::AppHandle, state: &Arc<Mutex<RunnerState>>
     emit_automation_status(app, state, "", &format!("启动失败: {message}"));
 }
 
-fn stop_automation_start(app: &tauri::AppHandle, state: &Arc<Mutex<RunnerState>>) {
+fn stop_automation_start(app: &crate::ProfileApp, state: &Arc<Mutex<RunnerState>>) {
     apply_runner_lifecycle_event(state, RunnerLifecycleEvent::StopRequested);
     emit_automation_status(app, state, "", "自动化已停止");
 }
@@ -253,98 +247,110 @@ pub(crate) fn effective_recognition_settings(
 }
 
 #[tauri::command]
-pub(crate) fn start_automation(
-    app: tauri::AppHandle,
-    config: RunConfig,
-    handle_state: tauri::State<'_, Mutex<RunnerHandle>>,
-    coordinator: tauri::State<'_, DeviceOperationCoordinator>,
-    debug_state: tauri::State<'_, debug::DebugSidecar>,
-) -> Result<(), String> {
-    start_automation_with_config(&app, config, &handle_state, &coordinator, &debug_state)
+pub(crate) fn start_automation(app: crate::ProfileApp, config: RunConfig) -> Result<(), String> {
+    start_battle(&app, BattleStart::Desktop(config)).map(|_| ())
 }
 
 #[tauri::command]
 pub(crate) fn start_rank_up_quest_automation(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     mut config: RunConfig,
     workflow: RankUpQuestStartRequest,
-    handle_state: tauri::State<'_, Mutex<RunnerHandle>>,
-    coordinator: tauri::State<'_, DeviceOperationCoordinator>,
-    debug_state: tauri::State<'_, debug::DebugSidecar>,
-    capture_state: tauri::State<'_, RankUpQuestCaptureState>,
+    capture_state: crate::ProfileState<RankUpQuestCaptureState>,
 ) -> Result<(), String> {
     let server = *app.state::<Mutex<Server>>().lock().unwrap();
-    if server != Server::Cn {
-        return Err("强化任务自动化首版仅支持国服".into());
-    }
-    apply_rank_up_quest_workflow(&mut config, workflow, &capture_state)?;
-    start_automation_with_config(&app, config, &handle_state, &coordinator, &debug_state)
+    apply_rank_up_quest_workflow(&mut config, workflow, &capture_state, server)?;
+    start_battle(&app, BattleStart::Desktop(config)).map(|_| ())
 }
 
-fn start_automation_with_config(
-    app: &tauri::AppHandle,
-    config: RunConfig,
-    handle_state: &Mutex<RunnerHandle>,
-    coordinator: &DeviceOperationCoordinator,
-    debug_state: &debug::DebugSidecar,
-) -> Result<(), String> {
-    start_automation_with_project(app, config, None, handle_state, coordinator, debug_state)
+pub(crate) enum BattleStart {
+    Desktop(RunConfig),
+    Interlude {
+        config: RunConfig,
+        project: crate::models::Project,
+    },
+    Mcp {
+        project_id: String,
+    },
 }
 
-pub(crate) fn start_automation_with_project(
-    app: &tauri::AppHandle,
-    mut config: RunConfig,
-    project_override: Option<crate::models::Project>,
-    handle_state: &Mutex<RunnerHandle>,
-    coordinator: &DeviceOperationCoordinator,
-    debug_state: &debug::DebugSidecar,
-) -> Result<(), String> {
-    let automation_lease =
-        coordinator.reserve(DeviceOperation::Automation(AutomationKind::Battle))?;
+fn validate_grand_lineup(config: &mut RunConfig) -> Result<(), String> {
+    let strategy = grand_strategy(config.grand_class);
+    strategy.normalize_servants(&mut config.grand_servants);
+    strategy.validate_servants(&config.grand_servants)
+}
 
-    let project = match project_override {
-        Some(project) => Some(project),
-        None => read_projects(app)?
-            .into_iter()
-            .find(|project| project.id == config.project_id),
-    };
-    let advanced_mode = project
-        .as_ref()
-        .map(|project| project.advanced_mode)
-        .unwrap_or(false);
-    if advanced_mode {
-        let strategy = grand_strategy(config.grand_class);
-        strategy.normalize_servants(&mut config.grand_servants);
-        strategy.validate_servants(&config.grand_servants)?;
-    }
-    let auto_battle = crate::commands::auto_battle::resolve_auto_battle_strategy(
-        app,
-        config.auto_battle_takeover,
-        config.auto_battle_profile_id.as_deref(),
-    )?;
-    let scenes = if advanced_mode || config.interlude_quest.is_some() {
-        Vec::new()
-    } else {
-        load_battle_scenes(app.clone(), config.project_id.clone())?
-    };
-    let advanced_scenes = if advanced_mode {
-        load_advanced_battle_scenes(app.clone(), config.project_id.clone())?
-    } else {
-        Vec::new()
-    };
+pub(crate) fn start_battle(app: &crate::ProfileApp, start: BattleStart) -> Result<String, String> {
+    let automation_lease = app
+        .state::<DeviceOperationCoordinator>()
+        .reserve(DeviceOperation::Automation(AutomationKind::Battle))?;
 
+    let started_by_mcp = matches!(start, BattleStart::Mcp { .. });
+    let (mut config, project, scenes, advanced_scenes) = match start {
+        BattleStart::Desktop(mut config) => {
+            let project = read_projects(app)?
+                .into_iter()
+                .find(|project| project.id == config.project_id)
+                .ok_or("未找到当前编队项目")?;
+            let (scenes, advanced_scenes) = if project.advanced_mode {
+                validate_grand_lineup(&mut config)?;
+                (
+                    Vec::new(),
+                    load_advanced_battle_scenes(app.clone(), config.project_id.clone())?,
+                )
+            } else {
+                (
+                    load_battle_scenes(app.clone(), config.project_id.clone())?,
+                    Vec::new(),
+                )
+            };
+            (config, project, scenes, advanced_scenes)
+        }
+        BattleStart::Interlude {
+            mut config,
+            project,
+        } => {
+            let (scenes, advanced_scenes) = if project.advanced_mode {
+                validate_grand_lineup(&mut config)?;
+                (
+                    Vec::new(),
+                    load_advanced_battle_scenes(app.clone(), config.project_id.clone())?,
+                )
+            } else if config.interlude_quest.is_some() {
+                (Vec::new(), Vec::new())
+            } else {
+                (
+                    load_battle_scenes(app.clone(), config.project_id.clone())?,
+                    Vec::new(),
+                )
+            };
+            (config, project, scenes, advanced_scenes)
+        }
+        BattleStart::Mcp { project_id } => {
+            let snapshot = read_config_snapshot(app, &project_id)?;
+            let mut config = RunConfig::from_project(&snapshot.project);
+            if snapshot.project.advanced_mode {
+                validate_grand_lineup(&mut config)?;
+            }
+            (
+                config,
+                snapshot.project,
+                snapshot.battle_scenes,
+                snapshot.advanced_battle_scenes,
+            )
+        }
+    };
     let selected_adb_serial = app
         .state::<Mutex<AdbDeviceSettings>>()
         .lock()
         .unwrap()
         .selected_adb_serial
         .clone();
+    let advanced_mode = project.advanced_mode;
     let server = *app.state::<Mutex<Server>>().lock().unwrap();
     let recognition_settings = effective_recognition_settings(
         *app.state::<Mutex<RecognitionSettings>>().lock().unwrap(),
-        project
-            .as_ref()
-            .and_then(|project| project.recognition_settings),
+        project.recognition_settings,
     );
     config.support_ce_threshold = recognition_settings.support_ce_threshold;
     config.support_ce_full_gate_threshold = recognition_settings.support_ce_full_gate_threshold;
@@ -357,8 +363,7 @@ pub(crate) fn start_automation_with_project(
     config.verify_skill_activation = recognition_settings.verify_skill_activation;
     config.enable_extra_class_filter = recognition_settings.enable_extra_class_filter;
     config.support_class_filter_mode = project
-        .as_ref()
-        .and_then(|project| project.recognition_settings)
+        .recognition_settings
         .and_then(|settings| settings.support_class_filter_mode)
         .unwrap_or_default();
     config.support_full_list_ocr_fallback = recognition_settings.support_full_list_ocr_fallback;
@@ -385,25 +390,25 @@ pub(crate) fn start_automation_with_project(
     config.auto_capture_skill_use_probe = debug_settings.auto_capture_skill_use_probe;
     config.auto_capture_unrecognized_critical_chance =
         debug_settings.auto_capture_unrecognized_critical_chance;
-    config.prefer_higher_critical_chance = project
-        .as_ref()
-        .is_some_and(|project| project.prefer_higher_critical_chance);
-    let mystic_code_gender = app
-        .state::<Mutex<AppUiSettings>>()
-        .lock()
-        .unwrap()
-        .mystic_code_gender;
-    let mystic_code_item_template =
-        resolve_mystic_code_item_template(&app, &config, mystic_code_gender);
+    config.prefer_higher_critical_chance = project.prefer_higher_critical_chance;
+    let mystic_code_item_templates = config
+        .mystic_code_id
+        .and_then(|id| {
+            resolve_mystic_code_assets_dir(app).map(|dir| mystic_code_item_templates(&dir, id))
+        })
+        .unwrap_or_default();
 
-    let team_check_targets = match project.as_ref() {
-        Some(project) => build_team_check_targets(
-            project,
+    let team_check_targets = if config.interlude_quest.is_some() {
+        // The interlude flow never reads a team layout, so it skips the
+        // normal team verification targets entirely.
+        TeamCheckPlan::empty()
+    } else {
+        build_team_check_targets(
+            &project,
             resolve_servant_assets_dir(app).as_deref(),
             resolve_ce_assets_dir(app).as_deref(),
-        )?,
-        None if config.interlude_quest.is_some() => Vec::new(),
-        None => return Err("未找到当前编队项目".into()),
+            server,
+        )?
     };
     let mystic_code_name = config.mystic_code_id.and_then(|id| {
         crate::commands::catalog::get_mystic_codes(app.clone())
@@ -412,16 +417,22 @@ pub(crate) fn start_automation_with_project(
             .find(|code| code.id == id)
             .map(|code| code.name)
     });
-    let team_verification = Arc::new(Mutex::new(if config.skip_team_verification {
-        TeamVerificationControl::skipped()
-    } else {
-        TeamVerificationControl::default()
-    }));
+    let auto_battle = crate::commands::auto_battle::resolve_auto_battle_strategy(
+        app,
+        config.auto_battle_takeover,
+        config.auto_battle_profile_id.as_deref(),
+    )?;
+    let run_id = uuid::Uuid::new_v4();
+    let run = Arc::new(BattleRunHandle::new(
+        run_id,
+        RunnerState::Starting,
+        config.max_mission_runs,
+    ));
+    if config.skip_team_verification {
+        *run.team_verification.lock().unwrap() = TeamVerificationControl::skipped();
+    }
     let app = app.clone();
-    let state = Arc::new(Mutex::new(RunnerState::Starting));
-    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop_after_current = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let run_recorder = match BattleRunRecorder::start(&app, config.max_mission_runs) {
+    let run_recorder = match BattleRunRecorder::start(&app, config.max_mission_runs, run_id) {
         Ok(recorder) => Some(recorder),
         Err(err) => {
             eprintln!("[battle-statistics] {err}");
@@ -429,20 +440,20 @@ pub(crate) fn start_automation_with_project(
         }
     };
 
-    {
-        let mut handle = handle_state.lock().unwrap();
-        handle.team_verification = team_verification.clone();
-        handle.state = state.clone();
-        handle.cancel = cancel.clone();
-        handle.stop_after_current = stop_after_current.clone();
-    }
+    app.state::<Mutex<RunnerHandle>>()
+        .lock()
+        .unwrap()
+        .replace_current(run.clone(), started_by_mcp);
 
-    let debug_sidecar = debug_state.0.clone();
+    if started_by_mcp {
+        let _ = app.emit("mcp-battle-started", config.max_mission_runs);
+    }
+    let debug_sidecar = app.state::<debug::DebugSidecar>().0.clone();
     std::thread::spawn(move || {
-        let _automation_lease = automation_lease;
+        let automation_lease = automation_lease;
         let _run_finish_guard = BattleRunFinishGuard {
             recorder: run_recorder.clone(),
-            state: state.clone(),
+            state: run.state.clone(),
         };
         let Some(AutomationSession {
             adb: adb_dev,
@@ -453,13 +464,14 @@ pub(crate) fn start_automation_with_project(
             &app,
             server,
             selected_adb_serial,
+            &automation_lease,
             &debug::DebugSidecar(debug_sidecar.clone()),
-            &cancel,
+            &run.cancel,
             StartupFeedback {
                 scope: "runner",
-                progress: &|message| emit_automation_status(&app, &state, "", message),
-                failed: &|message| fail_automation_start(&app, &state, message),
-                cancelled: &|| stop_automation_start(&app, &state),
+                progress: &|message| emit_automation_status(&app, &run.state, "", message),
+                failed: &|message| fail_automation_start(&app, &run.state, message),
+                cancelled: &|| stop_automation_start(&app, &run.state),
             },
             |sidecar| {
                 sidecar
@@ -493,34 +505,38 @@ pub(crate) fn start_automation_with_project(
             advanced_mode,
             advanced_scenes,
             app,
-            state,
-            cancel,
-            stop_after_current,
+            run.state.clone(),
+            run.cancel.clone(),
+            run.stop_after_current.clone(),
             screen_size,
             frame_size,
             assets_dir,
             ce_assets_dir,
-            mystic_code_item_template,
+            mystic_code_item_templates,
             server,
             Some(debug_sidecar),
             run_recorder,
-            team_verification,
+            run.progress.clone(),
+            run.team_verification.clone(),
             team_check_targets,
             mystic_code_name,
             auto_battle,
+            #[cfg(dev)]
+            run_id,
         );
         runner.run();
     });
 
-    Ok(())
+    Ok(run_id.to_string())
 }
 
 #[tauri::command]
 pub(crate) fn get_team_verification(
-    handle_state: tauri::State<'_, Mutex<RunnerHandle>>,
+    handle_state: crate::ProfileState<Mutex<RunnerHandle>>,
 ) -> Result<Option<TeamVerificationReport>, String> {
     let handle = handle_state.lock().unwrap();
-    let report = handle.team_verification.lock().unwrap().report.clone();
+    let run = &handle.current;
+    let report = run.team_verification.lock().unwrap().report.clone();
     Ok(report)
 }
 
@@ -529,14 +545,14 @@ pub(crate) fn resolve_team_verification(
     run_id: String,
     check_id: u64,
     decision: TeamVerificationDecision,
-    handle_state: tauri::State<'_, Mutex<RunnerHandle>>,
+    handle_state: crate::ProfileState<Mutex<RunnerHandle>>,
 ) -> Result<(), String> {
     let handle = handle_state.lock().unwrap();
-    if handle.cancel.load(Ordering::Relaxed) || *handle.state.lock().unwrap() != RunnerState::Paused
-    {
+    let run = &handle.current;
+    if run.cancel.load(Ordering::Relaxed) || *run.state.lock().unwrap() != RunnerState::Paused {
         return Err("当前没有待处理的编队检查".into());
     }
-    let result = handle
+    let result = run
         .team_verification
         .lock()
         .unwrap()
@@ -546,45 +562,83 @@ pub(crate) fn resolve_team_verification(
 
 #[tauri::command]
 pub(crate) fn stop_automation(
-    handle_state: tauri::State<'_, Mutex<RunnerHandle>>,
+    handle_state: crate::ProfileState<Mutex<RunnerHandle>>,
 ) -> Result<(), String> {
     let handle = handle_state.lock().unwrap();
-    handle.cancel.store(true, Ordering::Relaxed);
+    let run = &handle.current;
+    run.cancel.store(true, Ordering::Relaxed);
     Ok(())
+}
+
+pub(crate) fn stop_all_for_profile(app: &crate::ProfileApp) {
+    let _ = stop_automation(app.command_state());
+    let _ = stop_enhancement_automation(app.command_state());
+    let _ = stop_craft_essence_enhancement_automation(app.command_state());
+    let _ = stop_friend_point_summon_automation(app.command_state());
+    let _ = stop_lottery_draw(app.clone(), app.command_state());
 }
 
 #[tauri::command]
 pub(crate) fn stop_automation_after_current(
-    handle_state: tauri::State<'_, Mutex<RunnerHandle>>,
+    handle_state: crate::ProfileState<Mutex<RunnerHandle>>,
 ) -> Result<(), String> {
     let handle = handle_state.lock().unwrap();
-    handle.stop_after_current.store(true, Ordering::Relaxed);
+    let run = &handle.current;
+    run.stop_after_current.store(true, Ordering::Relaxed);
     Ok(())
 }
 
 #[tauri::command]
 pub(crate) fn get_automation_status(
-    handle_state: tauri::State<'_, Mutex<RunnerHandle>>,
+    handle_state: crate::ProfileState<Mutex<RunnerHandle>>,
 ) -> RunnerState {
     let handle = handle_state.lock().unwrap();
-    let state = handle.state.lock().unwrap().clone();
+    let run = &handle.current;
+    let state = run.state.lock().unwrap().clone();
     state
 }
 
 mod craft_essence;
 mod enhancement;
 mod friend_point;
+mod lottery_draw;
 mod servant_enhancement;
 mod startup;
 pub(crate) use craft_essence::*;
 pub(crate) use enhancement::*;
 pub(crate) use friend_point::*;
+pub(crate) use lottery_draw::*;
 pub(crate) use servant_enhancement::*;
 use startup::{prepare_automation_session, AutomationSession, StartupFeedback};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selects_available_outfit_icons_for_both_genders_of_the_configured_mystic_code() {
+        let assets = tempfile::tempdir().unwrap();
+        let selected = assets.path().join("10");
+        let other = assets.path().join("20");
+        std::fs::create_dir(&selected).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("item-female.png"), []).unwrap();
+        assert!(mystic_code_item_templates(assets.path(), 10).is_empty());
+
+        let male = selected.join("item-male.png");
+        let female = selected.join("item-female.png");
+        std::fs::write(&male, []).unwrap();
+        assert_eq!(
+            mystic_code_item_templates(assets.path(), 10),
+            vec![male.clone()]
+        );
+
+        std::fs::write(&female, []).unwrap();
+        assert_eq!(
+            mystic_code_item_templates(assets.path(), 10),
+            vec![female, male]
+        );
+    }
 
     #[test]
     fn input_size_for_taps_uses_stream_when_adb_size_missing() {

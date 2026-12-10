@@ -25,7 +25,16 @@ export interface ProjectSlot {
   craftEssenceIds?: number[];
   craftEssenceMultiSelect?: boolean;
   craftEssenceMlbRequired?: boolean;
+  ownedCraftEssenceMlb?: boolean;
+  ownedGrandMode?: boolean;
+  ownedGrandBondCraftEssenceId?: number | null;
+  ownedGrandCraftEssenceId?: number | null;
+  ownedGrandCraftEssenceMlb?: boolean | null;
 }
+
+export type OwnedGrandSlotChange =
+  | { type: "mode"; enabled: boolean }
+  | { type: "bondCraftEssence" | "grandCraftEssence"; craftEssenceId: number | null };
 
 export type BattleRepeatMode = "single" | "infinite" | "count";
 

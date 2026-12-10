@@ -39,7 +39,6 @@ interface CommandEditorProps {
   autoBattleProfileId?: string | null;
   onAutoBattleChange?: (enabled: boolean, profileId: string | null) => Promise<void>;
   onGrandServantsChange?: (grandServants: GrandServantConfig[]) => void;
-  onGrandCardStrategyChange?: (strategy: GrandCardStrategy) => void;
 }
 
 export function CommandEditor({
@@ -62,7 +61,6 @@ export function CommandEditor({
   autoBattleProfileId = null,
   onAutoBattleChange,
   onGrandServantsChange,
-  onGrandCardStrategyChange,
 }: CommandEditorProps) {
   const [step, setStep] = useState<CommandStep>("prep");
   const editor = useCommandDocument<BattleScene>(advancedMode ? null : projectId, false);
@@ -91,7 +89,6 @@ export function CommandEditor({
         autoBattleProfileId={autoBattleProfileId}
         onAutoBattleChange={onAutoBattleChange}
         onGrandServantsChange={onGrandServantsChange}
-        onGrandCardStrategyChange={onGrandCardStrategyChange}
       />
     );
   }

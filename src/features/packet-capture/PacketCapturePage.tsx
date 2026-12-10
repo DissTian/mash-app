@@ -1,11 +1,16 @@
-import { Button, Flex, IconButton, Skeleton } from "@radix-ui/themes";
+import { Callout, Button, Flex, IconButton, Link, Skeleton } from "@radix-ui/themes";
 import { CopyIcon, DownloadIcon, TrashIcon } from "@radix-ui/react-icons";
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { PageHeader } from "../../components/common/PageHeader";
 import { SectionHeading } from "../../components/common/SectionHeading";
 import { TaskActionButton } from "../../components/common/TaskActionButton";
+import { TaskSecondaryActionButton } from "../../components/common/TaskSecondaryActionButton";
+import { FooterNote } from "../../components/common/FooterNote";
 import type { CaptureHistoryEntry } from "../../types/packetCapture";
+import type { Server } from "../../types/server";
+import { CaptureAuthorization } from "./CaptureAuthorization";
 import { CaptureClientPicker } from "./CaptureClientPicker";
+import { CaptureImportDialog } from "./CaptureImportDialog";
 import { CaptureInventory, CaptureInventorySkeleton } from "./CaptureInventory";
 import { usePacketCapture } from "./usePacketCapture";
 import { openExternalUrl } from "../../tauri";
@@ -19,10 +24,12 @@ function timeLabel(timestamp: number) {
 
 const API_SERVICE_GUIDE = "https://docs.mash.xiaotongx.com/guides/package-capture/#api-%E6%9C%8D%E5%8A%A1";
 
-function CaptureStatusMessage({ message }: { message: string }) {
+function CaptureStatusMessage({ message, manualEntry }: { message: string; manualEntry?: ReactNode }) {
   const [failedMessage, setFailedMessage] = useState<string | null>(null);
-  return <>{message.split(/(开启 API 服务|创建 API key|复制生成的 API key)/g).map((part, index) =>
-    part === "开启 API 服务" || part === "创建 API key" || part === "复制生成的 API key"
+  return <>{message.split(/(开启 API 服务|创建 API key|复制生成的 API key|手动输入(?: Reqable API key| API key)?)/g).map((part, index) =>
+    part.startsWith("手动输入") && manualEntry
+      ? <Fragment key={index}>{manualEntry}</Fragment>
+      : part === "开启 API 服务" || part === "创建 API key" || part === "复制生成的 API key"
       ? <a key={index} href={API_SERVICE_GUIDE} target="_blank" rel="noopener noreferrer" onClick={event => {
         // Handle the desktop bridge explicitly and prevent a second open from
         // the opener plugin's document-level anchor listener.
@@ -31,7 +38,7 @@ function CaptureStatusMessage({ message }: { message: string }) {
         void openExternalUrl(API_SERVICE_GUIDE).catch(() => setFailedMessage(message));
       }}>{part}</a>
       : part,
-  )}{failedMessage === message && <small role="alert">无法打开浏览器，请手动访问：{API_SERVICE_GUIDE}</small>}</>;
+  )}{manualEntry && !message.includes("手动输入") && <> {manualEntry}</>}{failedMessage === message && <small role="alert">无法打开浏览器，请手动访问：{API_SERVICE_GUIDE}</small>}</>;
 }
 
 function CaptureEmpty({ title, detail, loading = false }: { title: string; detail?: string; loading?: boolean }) {
@@ -41,13 +48,16 @@ function CaptureEmpty({ title, detail, loading = false }: { title: string; detai
   </div>;
 }
 
-export function PacketCapturePage({ onBack, onNavigationLockChange }: { onBack: () => void; onNavigationLockChange?: (locked: boolean) => void }) {
-  const capture = usePacketCapture();
+export function PacketCapturePage({ server, onBack, onNavigationLockChange }: { server?: Server | null; onBack: () => void; onNavigationLockChange?: (locked: boolean) => void }) {
+  const captureSupported = server !== "TW";
+  const capture = usePacketCapture(captureSupported);
+  const [authorizationDialogId, setAuthorizationDialogId] = useState<string | null>(null);
   useEffect(() => {
     onNavigationLockChange?.(capture.navigationLocked);
   }, [capture.navigationLocked, onNavigationLockChange]);
   useEffect(() => () => onNavigationLockChange?.(false), [onNavigationLockChange]);
-  const history = capture.workspace?.history;
+  const authorization = capture.authorization;
+  const history = capture.history;
   const selected = capture.selected;
   const selectedEntry = history?.records.find(entry => entry.id === capture.selectedId);
   const response = selected?.response;
@@ -59,12 +69,15 @@ export function PacketCapturePage({ onBack, onNavigationLockChange }: { onBack: 
     groups.set(day, [...groups.get(day) ?? [], entry]);
   }
   return <main className="main-content-inner workspace-page packet-capture-page" aria-label="抓包">
-    <PageHeader title="数据抓包" english="PACKET CAPTURE" onBack={onBack} backDisabled={capture.navigationLocked}><CaptureClientPicker capture={capture} /></PageHeader>
+    <PageHeader title="数据抓包" english="PACKET CAPTURE" onBack={onBack} backDisabled={capture.navigationLocked}>{captureSupported && <CaptureClientPicker capture={capture} />}</PageHeader>
     <div className="capture-body">
       <aside className="capture-history" aria-label="抓包历史记录">
         <header className="capture-history-header">
           <div><small>HISTORY</small><h2>历史记录</h2></div>
-          <Button variant="ghost" color="gray" size="1" disabled={capture.busy || !history?.records.length} onClick={() => void capture.remove(null)}><TrashIcon />清空</Button>
+          <Flex className="capture-history-actions" gap="2" align="end">
+            <CaptureImportDialog disabled={capture.busy} onImported={capture.acceptImport} />
+            <Button variant="ghost" color="gray" size="1" disabled={capture.busy || !history?.records.length} onClick={() => void capture.remove(null)}><TrashIcon />清空</Button>
+          </Flex>
         </header>
         <div className="capture-history-scroll">
           {capture.initialLoading && <div className="capture-history-skeleton" role="status" aria-label="正在加载抓包历史">
@@ -81,14 +94,17 @@ export function PacketCapturePage({ onBack, onNavigationLockChange }: { onBack: 
               <IconButton variant="ghost" color="gray" size="1" aria-label={`删除 ${day} ${timeLabel(entry.capturedAt)}`} disabled={capture.busy} onClick={() => void capture.remove(entry.id)}><TrashIcon /></IconButton>
             </div>)}
           </section>)}
-          {!capture.initialLoading && !history?.records.length && <CaptureEmpty title="暂无历史记录" detail="完成抓包后自动保存" />}
+          {!capture.initialLoading && !history?.records.length && <CaptureEmpty title="暂无历史记录" detail="可手动导入，完成抓包后也会自动保存" />}
         </div>
       </aside>
       <div className="capture-detail">
         <section aria-label="抓包结果" aria-busy={loading}>
           <header className="capture-section-header">
             <SectionHeading rail stacked english="RESPONSE">抓包结果</SectionHeading>
-            {selectedEntry && <time>{dateLabel(selectedEntry.capturedAt)} {timeLabel(selectedEntry.capturedAt)}</time>}
+            {selectedEntry && <time dateTime={new Date(selectedEntry.capturedAt).toISOString()}>
+              {selectedEntry.imported && (selectedEntry.imported.loginAt === null ? "导入时间 · " : "登录时间 · ")}
+              {dateLabel(selectedEntry.capturedAt)} {timeLabel(selectedEntry.capturedAt)}
+            </time>}
           </header>
           <div className="capture-response-row">
             {loading ? <Skeleton className="capture-response-skeleton" height="14px" /> : <input aria-label="抓包原始响应" readOnly value={response?.body ?? ""} placeholder={capture.capturing ? "正在等待游戏响应…" : "等待抓包结果…"} />}
@@ -103,17 +119,31 @@ export function PacketCapturePage({ onBack, onNavigationLockChange }: { onBack: 
           {loading ? <CaptureInventorySkeleton /> : capture.recordError ? <CaptureEmpty title="数据加载失败" detail="点击左侧记录重试" /> : response?.items.length ? <CaptureInventory items={response.items} /> : <CaptureEmpty
             loading={capture.capturing && !response}
             title={response ? "暂无可预览的常用物品" : capture.capturing ? "正在等待游戏数据" : "尚无账户物品"}
-            detail={response ? undefined : capture.capturing ? "取得响应后，将自动保存并展示结果" : "点击下方开始，抓包完成后在此预览"}
+            detail={response ? undefined : capture.capturing ? "取得响应后，将自动保存并展示结果" : captureSupported ? "点击下方开始，抓包完成后在此预览" : undefined}
           />}
         </section>
       </div>
     </div>
+    {authorization && <CaptureAuthorization key={authorization.requestId} prompt={authorization} submit={capture.submitApiKey}
+      open={authorizationDialogId === authorization.requestId} onOpenChange={open => setAuthorizationDialogId(open ? authorization.requestId : null)} />}
+    {!!capture.warnings?.length && <Callout.Root color="amber" size="1" aria-label="抓包提醒">
+      <Callout.Text>{capture.warnings.map(warning => <span key={warning} style={{ display: "block" }}>{warning}</span>)}</Callout.Text>
+    </Callout.Root>}
     <Flex className="page-footer capture-footer" gap="5">
-      <div className="capture-status" role={capture.error ? "alert" : "status"} data-error={!!capture.error}>
-        {(capture.error || capture.message) && <><i className="capture-diamond" aria-hidden="true" /><span><CaptureStatusMessage message={capture.error || capture.message} /></span></>}
-      </div>
-      <Button variant="ghost" color="gray" className="capture-setup" aria-label="环境配置" title="设备需已安装 Reqable 并具备 root 权限；设备重启后需重新配置" disabled={capture.busy || capture.canStop} onClick={() => void capture.setup()}><span><small>SETUP</small><span>环境配置</span></span></Button>
-      <TaskActionButton label={capture.canStop ? "停止" : "开始"} running={capture.canStop} disabled={capture.operation === "stop" || (capture.busy && !capture.canStop)} onClick={() => void (capture.canStop ? capture.stop() : capture.start())} />
+      <FooterNote className="capture-status" role={capture.error ? "alert" : "status"}>
+        {(capture.error || capture.message) && <CaptureStatusMessage message={capture.error || capture.message} manualEntry={authorization && <Link asChild>
+          <button type="button" onClick={() => setAuthorizationDialogId(authorization.requestId)}>手动输入</button>
+        </Link>} />}
+        {!captureSupported && <>{(capture.error || capture.message) && " "}台服暂不支持抓包</>}
+      </FooterNote>
+      <TaskSecondaryActionButton
+        label="环境配置"
+        eyebrow="SETUP"
+        title="设备需已安装 Reqable 并具备 root 权限；设备重启后需重新配置"
+        disabled={!captureSupported || capture.busy || capture.canStop}
+        onClick={() => void capture.setup()}
+      />
+      <TaskActionButton label={capture.canStop ? "停止" : "开始"} running={capture.canStop} disabled={capture.operation === "stop" || (!capture.canStop && (!captureSupported || capture.busy))} onClick={() => void (capture.canStop ? capture.stop() : capture.start())} />
     </Flex>
   </main>;
 }

@@ -24,6 +24,7 @@ export const BATTLE_SCENE_FAIL_HINTS: Record<string, string> = {
 };
 
 export const EMPTY_DEBUG_SELECT_VALUE = "__empty__";
+export const COMMAND_CARD_SUIT_LABELS = { b: "红卡", a: "蓝卡", q: "绿卡" } as const;
 
 const DEBUG_PREFS_STORAGE_KEY = "mash.debugPagePrefs.v1";
 
@@ -230,7 +231,7 @@ export function timestamp(): string {
     .join(":");
 }
 
-export function readDebugPrefs(): DebugPagePrefs {
+export function readLegacyDebugPrefs(): DebugPagePrefs {
   try {
     const raw = window.localStorage.getItem(DEBUG_PREFS_STORAGE_KEY);
     if (!raw) return {};
@@ -238,15 +239,6 @@ export function readDebugPrefs(): DebugPagePrefs {
     return parsed && typeof parsed === "object" ? parsed : {};
   } catch {
     return {};
-  }
-}
-
-export function writeDebugPrefs(prefs: DebugPagePrefs) {
-  try {
-    window.localStorage.setItem(DEBUG_PREFS_STORAGE_KEY, JSON.stringify(prefs));
-  } catch {
-    // Debug preferences are best-effort; private mode/quota errors should
-    // never break the page.
   }
 }
 

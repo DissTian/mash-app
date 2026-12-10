@@ -101,6 +101,10 @@ vi.mock("@tauri-apps/api/core", () => ({
     switch (cmd) {
       case "run_startup_migration":
         return { migrated: false, from: null, to: "/tmp/mash-app-data" };
+      case "current_profile":
+        return { id: "default", name: "默认配置", server: "JP" };
+      case "list_profiles":
+        return [{ id: "default", name: "默认配置", server: "JP" }];
       case "get_team_verification":
         return null;
       case "get_servants":
@@ -151,7 +155,7 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "pick_config_import_file":
         return null;
       case "list_exportable_configs":
-        return [];
+        return { sections: [], catalogWarning: null };
       case "export_configs":
         return null;
       case "preview_config_import":
@@ -258,10 +262,10 @@ vi.mock("@tauri-apps/api/core", () => ({
         return [];
       case "select_adb_device":
         return { connected: true, deviceName: args?.serial };
-      case "connect_adb_port":
-        return `127.0.0.1:${args?.port}`;
-      case "reset_bluestacks_adb_connection":
-        return { ok: true, steps: [] };
+      case "connect_adb_device":
+        return `${args?.host}:${args?.port}`;
+      case "reset_adb_connection":
+        throw new Error("请先在状态栏选择或连接 ADB 设备");
       case "get_use_bluestack":
         return false;
       case "get_server":
@@ -341,9 +345,7 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "should_check_updates_today":
         return false;
       case "get_packet_capture_workspace":
-        return { capture: { phase: "idle", serial: null, message: "" }, history: { records: [], defaultRecordId: null } };
-      case "get_packet_capture_response":
-        return { phase: "idle", serial: null, message: "", response: null };
+        return { capture: { phase: "idle", serial: null, message: "" }, history: { revision: 0, records: [], defaultRecordId: null } };
       case "mark_update_checked_today":
         return null;
       // Default to "no portrait on disk" so component tests render
@@ -363,10 +365,6 @@ vi.mock("@tauri-apps/api/core", () => ({
   // string that the component can hand to `<img src>` so assertions
   // can target it.
   convertFileSrc: (path: string) => `asset://${path}`,
-}));
-
-vi.mock("@tauri-apps/plugin-updater", () => ({
-  check: vi.fn(async () => null),
 }));
 
 // Reset DOM + mock state between tests so one component leaking state

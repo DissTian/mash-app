@@ -1,13 +1,32 @@
 import { useCallback, useMemo, useState } from "react";
 import { Box, Button, Checkbox, Dialog, Flex, Spinner, Text } from "@radix-ui/themes";
 import { invoke } from "../../tauri";
+import {
+  ChevronDownIcon,
+  ChevronRightIcon,
+  DownloadIcon,
+  UploadIcon,
+} from "@radix-ui/react-icons";
+import { SettingsRow } from "./SettingsRow";
+import { FooterNote } from "../../components/common/FooterNote";
 import type {
   ConfigImportPreview,
   ConfigImportResult,
-  ExportableConfigSummary,
+  ExportableConfigs,
   ExportConfigsResult,
 } from "../../types/dataManagement";
 import type { Project } from "../../types/project";
+
+function exportSectionKey(groupId: string | null) {
+  return groupId === null ? "ungrouped" : `group:${groupId}`;
+}
+
+function selectionState(configIds: string[], selectedIds: Set<string>) {
+  const selectedCount = configIds.filter((id) => selectedIds.has(id)).length;
+  if (selectedCount === 0) return false;
+  if (selectedCount === configIds.length) return true;
+  return "indeterminate";
+}
 
 interface SettingsDataManagementPageProps {
   onProjectsImported?: (projects: Project[]) => void;
@@ -17,7 +36,8 @@ export function SettingsDataManagementPage({
   onProjectsImported,
 }: SettingsDataManagementPageProps) {
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
-  const [exportableConfigs, setExportableConfigs] = useState<ExportableConfigSummary[]>([]);
+  const [exportableConfigs, setExportableConfigs] = useState<ExportableConfigs | null>(null);
+  const [expandedSectionKeys, setExpandedSectionKeys] = useState<Set<string>>(() => new Set());
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [exportLoading, setExportLoading] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -31,9 +51,13 @@ export function SettingsDataManagementPage({
   const [importError, setImportError] = useState<string | null>(null);
   const [importMessage, setImportMessage] = useState<string | null>(null);
 
-  const allSelected = useMemo(
-    () => exportableConfigs.length > 0 && selectedIds.size === exportableConfigs.length,
-    [exportableConfigs.length, selectedIds.size],
+  const exportSections = useMemo(
+    () => exportableConfigs?.sections ?? [],
+    [exportableConfigs],
+  );
+  const allExportableConfigs = useMemo(
+    () => exportSections.flatMap((section) => section.configs),
+    [exportSections],
   );
   const allImportSelected = useMemo(
     () =>
@@ -46,12 +70,15 @@ export function SettingsDataManagementPage({
   const openExportDialog = useCallback(async () => {
     setExportDialogOpen(true);
     setExportLoading(true);
+    setExportableConfigs(null);
+    setSelectedIds(new Set());
+    setExpandedSectionKeys(new Set());
     setExportError(null);
     setExportMessage(null);
     try {
-      const configs = await invoke<ExportableConfigSummary[]>("list_exportable_configs");
+      const configs = await invoke<ExportableConfigs>("list_exportable_configs");
       setExportableConfigs(configs);
-      setSelectedIds(new Set(configs.map((config) => config.id)));
+      setSelectedIds(new Set(configs.sections.flatMap((section) => section.configs.map((config) => config.id))));
     } catch (err) {
       setExportError(String(err));
     } finally {
@@ -59,21 +86,32 @@ export function SettingsDataManagementPage({
     }
   }, []);
 
-  const toggleExportConfig = useCallback((id: string, checked: boolean) => {
+  const toggleExportConfigs = useCallback((ids: string[], checked: boolean) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
-      if (checked) {
-        next.add(id);
-      } else {
-        next.delete(id);
+      for (const id of ids) {
+        if (checked) {
+          next.add(id);
+        } else {
+          next.delete(id);
+        }
       }
       return next;
     });
   }, []);
 
   const toggleAllExportConfigs = useCallback((checked: boolean) => {
-    setSelectedIds(checked ? new Set(exportableConfigs.map((config) => config.id)) : new Set());
-  }, [exportableConfigs]);
+    setSelectedIds(checked ? new Set(allExportableConfigs.map((config) => config.id)) : new Set());
+  }, [allExportableConfigs]);
+
+  const toggleExportSection = useCallback((sectionKey: string) => {
+    setExpandedSectionKeys((current) => {
+      const next = new Set(current);
+      if (next.has(sectionKey)) next.delete(sectionKey);
+      else next.add(sectionKey);
+      return next;
+    });
+  }, []);
 
   const handleExport = useCallback(async () => {
     setExportLoading(true);
@@ -81,7 +119,9 @@ export function SettingsDataManagementPage({
     setExportMessage(null);
     try {
       const result = await invoke<ExportConfigsResult | null>("export_configs", {
-        projectIds: Array.from(selectedIds),
+        projectIds: allExportableConfigs
+          .filter((config) => selectedIds.has(config.id))
+          .map((config) => config.id),
       });
       if (result) {
         setExportMessage(`已导出 ${result.exportedCount} 个配置：${result.filePath}`);
@@ -94,7 +134,7 @@ export function SettingsDataManagementPage({
     } finally {
       setExportLoading(false);
     }
-  }, [selectedIds]);
+  }, [allExportableConfigs, selectedIds]);
 
   const handlePickImportFile = useCallback(async () => {
     setImportLoading(true);
@@ -162,98 +202,128 @@ export function SettingsDataManagementPage({
   }, [importFilePath, importPreview, onProjectsImported, selectedImportKeys]);
 
   return (
-    <Flex direction="column" gap="4">
-      <Box className="settings-data-panel">
-        <Flex align="start" justify="between" gap="4">
-          <Box>
-            <Text size="3" weight="bold">
-              导入队伍
-            </Text>
-            <Text size="2" color="gray" className="settings-data-description">
-              选择要导入的队伍打包文件
-            </Text>
-          </Box>
-          <Button type="button" variant="soft" color="gray" onClick={handlePickImportFile} disabled={importLoading}>
-            {importLoading && !importDialogOpen ? <Spinner size="1" /> : null}
-            <Text size="2">导入队伍</Text>
+    <Flex direction="column" className="settings-section-panel settings-basic settings-with-footer">
+      <Flex direction="column" className="recognition-setting-block">
+        <SettingsRow label="导入队伍" description="选择要导入的队伍打包文件">
+          <Button type="button" size="1" variant="ghost" className="settings-data-action"
+            onClick={handlePickImportFile} disabled={importLoading}>
+            {importLoading && !importDialogOpen ? <Spinner size="1" /> : <UploadIcon />}
+            导入队伍
           </Button>
-        </Flex>
-        {importError && (
-          <Text size="2" color="red" className="settings-data-status">
-            导入失败：{importError}
-          </Text>
-        )}
-        {importMessage && !importDialogOpen && (
-          <Text size="2" color="gray" className="settings-data-status">
-            {importMessage}
-          </Text>
-        )}
-      </Box>
+        </SettingsRow>
+        <SettingsRow label="导出队伍" description="将选择的队伍导出到目标文件夹">
+          <Button type="button" size="1" variant="ghost" className="settings-data-action" onClick={openExportDialog}>
+            <DownloadIcon />导出队伍
+          </Button>
+        </SettingsRow>
+      </Flex>
 
-      <Box className="settings-data-panel">
-        <Flex align="start" justify="between" gap="4">
-          <Box>
-            <Text size="3" weight="bold">
-              导出队伍
-            </Text>
-            <Text size="2" color="gray" className="settings-data-description">
-              将选择的队伍导出到目标文件夹
-            </Text>
-          </Box>
-          <Button type="button" variant="soft" color="gray" onClick={openExportDialog}>
-            <Text size="2">导出队伍</Text>
-          </Button>
-        </Flex>
-        {exportMessage && !exportDialogOpen && (
-          <Text size="2" color="gray" className="settings-data-status">
-            {exportMessage}
-          </Text>
-        )}
-      </Box>
+      <Flex direction="column" gap="2" className="settings-footer-note">
+        {importError && !importDialogOpen && <FooterNote role="alert">导入失败：{importError}</FooterNote>}
+        {importMessage && !importDialogOpen && <FooterNote role="status">{importMessage}</FooterNote>}
+        {exportError && !exportDialogOpen && <FooterNote role="alert">导出失败：{exportError}</FooterNote>}
+        {exportMessage && !exportDialogOpen && <FooterNote role="status">{exportMessage}</FooterNote>}
+      </Flex>
 
       <Dialog.Root open={exportDialogOpen} onOpenChange={setExportDialogOpen}>
-        <Dialog.Content maxWidth="520px">
+        <Dialog.Content maxWidth="560px" className="settings-export-dialog">
           <Dialog.Title>导出队伍</Dialog.Title>
+          <Dialog.Description size="2" color="gray">
+            展开分组并勾选要导出的队伍。
+          </Dialog.Description>
           <Flex direction="column" gap="3">
-            {exportLoading && exportableConfigs.length === 0 ? (
+            {exportLoading && exportableConfigs === null ? (
               <Flex align="center" gap="2">
                 <Spinner size="1" />
                 <Text size="2" color="gray">
                   正在读取队伍…
                 </Text>
               </Flex>
-            ) : exportableConfigs.length === 0 ? (
+            ) : exportableConfigs !== null && allExportableConfigs.length === 0 ? (
               <Text size="2" color="gray">
                 当前没有可导出的队伍。
               </Text>
-            ) : (
+            ) : exportableConfigs === null ? null : (
               <>
+                {exportableConfigs.catalogWarning && (
+                  <Text size="1" color="amber" role="status">
+                    {exportableConfigs.catalogWarning}
+                  </Text>
+                )}
                 <label className="settings-data-check-row settings-data-check-row-all">
                   <Checkbox
-                    checked={allSelected}
+                    checked={selectionState(allExportableConfigs.map((config) => config.id), selectedIds)}
                     onCheckedChange={(checked) => toggleAllExportConfigs(checked === true)}
                   />
                   <Text size="2" weight="medium">
                     全选
                   </Text>
                 </label>
-                <Flex direction="column" gap="2" className="settings-data-list">
-                  {exportableConfigs.map((config) => (
-                    <label key={config.id} className="settings-data-check-row">
-                      <Checkbox
-                        checked={selectedIds.has(config.id)}
-                        onCheckedChange={(checked) =>
-                          toggleExportConfig(config.id, checked === true)
-                        }
-                      />
-                      <Box>
-                        <Text size="2" weight="medium">
-                          {config.name}
-                        </Text>
+                <Box className="settings-export-sections">
+                  {exportSections.map((section) => {
+                    const sectionKey = exportSectionKey(section.groupId);
+                    const configIds = section.configs.map((config) => config.id);
+                    const isExpanded = expandedSectionKeys.has(sectionKey);
+                    return (
+                      <Box
+                        key={sectionKey}
+                        className="settings-export-section"
+                        data-export-section={sectionKey}
+                      >
+                        <Flex align="center" gap="1" className="settings-export-section-header">
+                          <Checkbox
+                            aria-label={`${section.name} 全选`}
+                            checked={selectionState(configIds, selectedIds)}
+                            disabled={configIds.length === 0}
+                            onCheckedChange={(checked) => toggleExportConfigs(configIds, checked === true)}
+                          />
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            className="settings-export-section-button"
+                            aria-label={`${isExpanded ? "折叠" : "展开"} ${section.name}`}
+                            aria-expanded={isExpanded}
+                            aria-controls={`settings-export-${sectionKey}`}
+                            onClick={() => toggleExportSection(sectionKey)}
+                          >
+                            {isExpanded ? <ChevronDownIcon /> : <ChevronRightIcon />}
+                            <Text size="2" weight="medium">{section.name}</Text>
+                            <Text size="1" color="gray" className="settings-export-section-count">
+                              {section.configs.length}
+                            </Text>
+                          </Button>
+                        </Flex>
+                        <Box
+                          id={`settings-export-${sectionKey}`}
+                          className="settings-export-section-configs"
+                          hidden={!isExpanded}
+                        >
+                          {section.configs.length === 0 ? (
+                            <Text size="1" color="gray" className="settings-export-section-empty">
+                              暂无队伍
+                            </Text>
+                          ) : (
+                            section.configs.map((config) => (
+                              <label key={config.id} className="settings-data-check-row">
+                                <Checkbox
+                                  aria-label={config.name}
+                                  checked={selectedIds.has(config.id)}
+                                  onCheckedChange={(checked) =>
+                                    toggleExportConfigs([config.id], checked === true)
+                                  }
+                                />
+                                <Text size="2" weight="medium">{config.name}</Text>
+                                <Text size="1" color="gray" className="settings-export-team-mode">
+                                  {config.advancedMode ? "高级" : "普通"}
+                                </Text>
+                              </label>
+                            ))
+                          )}
+                        </Box>
                       </Box>
-                    </label>
-                  ))}
-                </Flex>
+                    );
+                  })}
+                </Box>
               </>
             )}
             {exportError && (
@@ -272,7 +342,7 @@ export function SettingsDataManagementPage({
                 onClick={handleExport}
                 disabled={exportLoading || selectedIds.size === 0}
               >
-                {exportLoading && exportableConfigs.length > 0 ? <Spinner size="1" /> : null}
+                {exportLoading && exportableConfigs !== null ? <Spinner size="1" /> : null}
                 <Text size="2">导出</Text>
               </Button>
             </Flex>

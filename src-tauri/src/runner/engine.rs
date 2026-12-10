@@ -11,10 +11,7 @@ pub(super) fn unknown_screen_wait_message(
     unknown_count: u32,
     timeout: u32,
 ) -> String {
-    let server_label = match server {
-        Server::Cn => "国服",
-        Server::Jp => "日服",
-    };
+    let server_label = server.label();
     format!("等待识别画面[{server_label}]... ({unknown_count}/{timeout})")
 }
 
@@ -24,11 +21,36 @@ pub(super) fn support_search_screen_exited(previous: Screen, current: Screen) ->
         && current != Screen::Unknown
 }
 
+pub(super) fn support_select_entry_wait(previous: Screen, current: Screen) -> Option<Duration> {
+    (current == Screen::SupportSelect && previous != Screen::SupportSelect)
+        .then_some(Duration::from_secs(2))
+}
+
 impl Runner {
     // -- main loop -----------------------------------------------------------
 
     pub fn run(mut self) {
-        if let Err(message) = self.run_loop() {
+        let mut support_trace = SupportSearchTrace::default();
+        let result = self.run_loop(&mut support_trace);
+        if support_trace.is_active() {
+            let failed =
+                result.is_err() || matches!(*self.state.lock().unwrap(), RunnerState::Error { .. });
+            support_trace.finish(SearchOutcome::on_runner_exit(failed, self.is_cancelled()));
+        }
+        #[cfg(dev)]
+        if self.battle_trace.is_active() {
+            let outcome = if result.is_err()
+                || matches!(*self.state.lock().unwrap(), RunnerState::Error { .. })
+            {
+                "failed"
+            } else if self.is_cancelled() {
+                "cancelled"
+            } else {
+                "interrupted"
+            };
+            self.battle_trace.finish(outcome);
+        }
+        if let Err(message) = result {
             self.transition_lifecycle(RunnerLifecycleEvent::Failed {
                 message: message.to_string(),
             });
@@ -37,7 +59,7 @@ impl Runner {
         }
     }
 
-    fn run_loop(&mut self) -> AutomationResult<()> {
+    fn run_loop(&mut self, support_trace: &mut SupportSearchTrace) -> AutomationResult<()> {
         if self.interlude_quest_active() {
             self.sidecar().use_interlude_detection();
         } else {
@@ -65,7 +87,24 @@ impl Runner {
                 return Ok(());
             }
 
-            let mut screen = match self.sidecar().detect(None).recoverable()? {
+            let detection = if support_trace.is_active() {
+                support_trace.in_scope(|| {
+                    support_phase!("support.detect_screen", self.sidecar().detect(None))
+                })
+            } else {
+                #[cfg(dev)]
+                let span =
+                    battle_span!(self, "battle.detect_screen", screen = tracing::field::Empty);
+                #[cfg(dev)]
+                let _entered = span.enter();
+                let detection = self.sidecar().detect(None);
+                #[cfg(dev)]
+                if let Ok(screen) = &detection {
+                    span.record("screen", tracing::field::display(screen));
+                }
+                detection
+            };
+            let mut screen = match detection.recoverable()? {
                 Ok(s) => s,
                 Err(e) => {
                     self.transition_lifecycle(RunnerLifecycleEvent::Failed {
@@ -76,6 +115,9 @@ impl Runner {
                     return Ok(());
                 }
             };
+
+            #[cfg(dev)]
+            self.battle_trace.observe_exit(screen, self.is_cancelled());
 
             if !self.interlude_navigation_phase()
                 && !self.interlude_stage_recovery_active()
@@ -123,6 +165,14 @@ impl Runner {
             }
 
             if support_search_screen_exited(last_detected_screen, screen) {
+                if support_trace.is_active() {
+                    let outcome = if self.is_cancelled() {
+                        SearchOutcome::Cancelled
+                    } else {
+                        SearchOutcome::on_screen_exit(screen, self.support_selected)
+                    };
+                    support_trace.finish(outcome);
+                }
                 self.release_support_ocr()?;
             }
 
@@ -147,7 +197,12 @@ impl Runner {
                     return Ok(());
                 }
                 unknown_count = 0;
-                thread::sleep(POLL_INTERVAL);
+                last_detected_screen = screen;
+                battle_step!(
+                    self,
+                    "battle.poll_wait",
+                    support_trace.wait_for_poll(POLL_INTERVAL)
+                );
                 continue;
             }
 
@@ -170,7 +225,11 @@ impl Runner {
                 if matches!(*self.state.lock().unwrap(), RunnerState::Error { .. }) {
                     return Ok(());
                 }
-                thread::sleep(POLL_INTERVAL);
+                battle_step!(
+                    self,
+                    "battle.poll_wait",
+                    support_trace.wait_for_poll(POLL_INTERVAL)
+                );
                 continue;
             }
 
@@ -186,9 +245,7 @@ impl Runner {
             if screen != Screen::BattleResultLoot {
                 self.battle_result_loot_handled = false;
             }
-            if screen != Screen::BattleResultFriendRequest {
-                self.battle_result_friend_request_handled = false;
-            }
+            self.friend_request.observe_screen(screen);
             if screen != Screen::BattleResultBond {
                 self.battle_result_bond_handled = false;
             }
@@ -281,13 +338,39 @@ impl Runner {
                     last_detected_screen = screen;
                     self.handle_team_change();
                 }
-                Screen::SupportSelect => {
+                Screen::OwnedGrandCePopup => {
                     unknown_count = 0;
                     last_detected_screen = screen;
                     if self.interlude_quest_active() {
                         self.handle_interlude_support_select()?;
                     } else {
-                        self.handle_support_select()?;
+                        self.handle_owned_grand_ce_popup();
+                    }
+                }
+                Screen::SupportSelect => {
+                    unknown_count = 0;
+                    let entry_wait = support_select_entry_wait(last_detected_screen, screen);
+                    last_detected_screen = screen;
+                    if let Some(wait) = entry_wait {
+                        self.support_selected = false;
+                        support_trace.begin();
+                        #[cfg(dev)]
+                        support_trace.record_quest(
+                            self.battle_trace.run_id(),
+                            self.completed_mission_runs.saturating_add(1),
+                        );
+                        self.emit("SupportSelect", "等待助战页面就绪…");
+                        support_trace.in_scope(|| {
+                            support_phase!("support.entry_wait", thread::sleep(wait));
+                        });
+                        // Detect again after the entry animation before any
+                        // class-filter, CE-only, or first-row selection tap.
+                        continue;
+                    }
+                    if self.interlude_quest_active() {
+                        self.handle_interlude_support_select()?;
+                    } else {
+                        support_trace.in_scope(|| self.handle_support_select())?;
                     }
                 }
                 Screen::ServantSelect => {
@@ -302,11 +385,17 @@ impl Runner {
                 Screen::Battle => {
                     unknown_count = 0;
                     last_detected_screen = screen;
+                    #[cfg(dev)]
+                    self.battle_trace
+                        .begin(self.completed_mission_runs.saturating_add(1), "resumed");
                     self.handle_battle()?;
                 }
                 Screen::Attack => {
                     unknown_count = 0;
                     last_detected_screen = screen;
+                    #[cfg(dev)]
+                    self.battle_trace
+                        .begin(self.completed_mission_runs.saturating_add(1), "resumed");
                     if self.battle.awaiting_attack_resolution() {
                         match attack_submission_wait_gate(
                             self.battle.attack_submission_started_at(),
@@ -322,8 +411,7 @@ impl Runner {
                             }
                         }
                     } else {
-                        self.battle
-                            .transition(BattleFlowEvent::AttackScreenDetected);
+                        self.transition_battle_flow(BattleFlowEvent::AttackScreenDetected);
                         self.handle_attack()?;
                     }
                 }
@@ -350,26 +438,33 @@ impl Runner {
                 Screen::BattleResultContinue => {
                     unknown_count = 0;
                     last_detected_screen = screen;
-                    self.handle_battle_result_continue();
+                    self.handle_battle_result_continue()?;
                 }
                 Screen::APRecovery => {
                     unknown_count = 0;
                     last_detected_screen = screen;
                     self.handle_ap_recovery()?;
                 }
-                Screen::Unknown => {
+                Screen::Unknown
+                | Screen::InterludeList
+                | Screen::InterludeMap
+                | Screen::InterludeStory
+                | Screen::InterludeCompletion => {
                     unknown_count += 1;
                     let timeout = self.config.unknown_screen_timeout_count;
                     if unknown_count >= timeout {
+                        #[cfg(dev)]
+                        self.battle_trace
+                            .finish_with_reason("timed_out", "screen_detection");
                         let message = if self.interlude_navigation_phase() {
-                            "当前不是干净的主界面/迦勒底之门（可能有登录奖励或公告弹窗），请先关闭后重试"
+                            "当前不是干净的主界面/迦勒底之门（可能有登录奖励或公告弹窗），请先关闭后重试".to_string()
                         } else if self.rank_up_quest_transition_message().is_some() {
-                            "等待强化任务页面切换超时"
+                            "等待强化任务页面切换超时".into()
                         } else {
-                            "无法识别当前画面"
+                            "无法识别当前画面".into()
                         };
                         self.transition_lifecycle(RunnerLifecycleEvent::Failed {
-                            message: message.into(),
+                            message: message.clone(),
                         });
                         self.emit(
                             if self.interlude_navigation_phase() {
@@ -381,7 +476,7 @@ impl Runner {
                             },
                             &format!("{message}，已停止"),
                         );
-                        self.save_recognition_failure(message);
+                        self.save_recognition_failure(&message);
                         return Ok(());
                     }
                     if let Some(message) = self.interlude_quest_transition_message() {
@@ -406,7 +501,11 @@ impl Runner {
                                 thread::sleep(ACTION_DELAY);
                             }
                         }
-                        thread::sleep(POLL_INTERVAL);
+                        battle_step!(
+                            self,
+                            "battle.poll_wait",
+                            support_trace.wait_for_poll(POLL_INTERVAL)
+                        );
                         continue;
                     }
                     self.emit(
@@ -431,18 +530,37 @@ impl Runner {
                 return Ok(());
             }
 
-            thread::sleep(POLL_INTERVAL);
+            battle_step!(
+                self,
+                "battle.poll_wait",
+                support_trace.wait_for_poll(POLL_INTERVAL)
+            );
         }
     }
 
     // -- battle screen handlers ----------------------------------------------
+
+    pub(super) fn transition_battle_flow(
+        &mut self,
+        event: BattleFlowEvent,
+    ) -> BattleFlowTransition {
+        let transition = self.battle.transition(event);
+        #[cfg(dev)]
+        self.battle_trace
+            .on_transition(transition, self.completed_mission_runs.saturating_add(1));
+        transition
+    }
 
     fn skip_attack_animation_if_due(&mut self, screen: Screen, actionable: bool) -> bool {
         if self
             .battle
             .attack_animation_skip_due(screen, actionable, Instant::now())
         {
-            return self.tap_skip_animation_button("出卡后等待战斗动作");
+            return battle_step!(
+                self,
+                "battle.skip_animation",
+                self.tap_skip_animation_button("出卡后等待战斗动作")
+            );
         }
         true
     }
@@ -451,18 +569,22 @@ impl Runner {
     /// Keep the normal screen router from treating them as fresh setup pages.
     fn handle_battle_load_screen(&mut self, screen: Screen) -> AutomationResult<bool> {
         Ok(
-            match self.battle.observe_battle_load(
-                screen,
-                Instant::now(),
-                self.config.unknown_screen_timeout_count,
-            ) {
+            match self
+                .transition_battle_flow(BattleFlowEvent::BattleLoadObserved {
+                    screen,
+                    at: Instant::now(),
+                    timeout_count: self.config.unknown_screen_timeout_count,
+                })
+                .battle_load_gate
+                .unwrap_or(BattleLoadGate::NotWaiting)
+            {
                 BattleLoadGate::NotWaiting => false,
                 BattleLoadGate::Waiting => {
                     self.emit("TeamConfirm", "等待进入战斗页面…");
                     true
                 }
                 BattleLoadGate::RetryStart { attempt } => {
-                    self.retry_quest_start(attempt)?;
+                    battle_step!(self, "battle.start_retry", self.retry_quest_start(attempt))?;
                     true
                 }
                 gate @ (BattleLoadGate::TimedOut | BattleLoadGate::StartRetriesExhausted) => {
@@ -493,20 +615,22 @@ impl Runner {
                 return Ok(());
             }
             AttackScreenWaitGate::TimedOut => {
-                self.battle
-                    .transition(BattleFlowEvent::AttackScreenWaitTimedOut);
+                self.transition_battle_flow(BattleFlowEvent::AttackScreenWaitTimedOut);
                 self.emit_warn("Battle", "等待指令卡画面超时，恢复 Battle 处理");
             }
             AttackScreenWaitGate::NotWaiting => {}
         }
 
         // Check if the attack button is present (our turn to act)
-        let attack_present = self
-            .sidecar()
-            .find_element_by_name(None, BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT)
-            .recoverable()?
-            .map(|m| m.found)
-            .unwrap_or(false);
+        let attack_present = battle_step!(
+            self,
+            "battle.actionable_probe",
+            self.sidecar()
+                .find_element_by_name(None, BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT)
+        )
+        .recoverable()?
+        .map(|m| m.found)
+        .unwrap_or(false);
 
         if !self.skip_attack_animation_if_due(Screen::Battle, attack_present) {
             return Ok(());
@@ -519,14 +643,20 @@ impl Runner {
 
         let attack_returned_after_submit = self.battle.awaiting_attack_resolution();
         if !attack_returned_after_submit {
-            self.battle.transition(BattleFlowEvent::BattleActionable);
+            self.transition_battle_flow(BattleFlowEvent::BattleActionable);
+        }
+        #[cfg(dev)]
+        if attack_returned_after_submit {
+            self.battle_trace.begin_hud_wait();
         }
 
         // Read the current battle scene (m of n) from the BATTLE label HUD.
-        let screen_scene = match self
-            .sidecar()
-            .read_battle_scene(None, BATTLE_SCENE_REGION)
-            .recoverable()?
+        let screen_scene = match battle_step!(
+            self,
+            "battle.read_hud",
+            self.sidecar().read_battle_scene(None, BATTLE_SCENE_REGION)
+        )
+        .recoverable()?
         {
             Ok(scene) => scene,
             Err(error) => {
@@ -534,32 +664,50 @@ impl Runner {
                 return Ok(());
             }
         };
+        let now = Instant::now();
+        let requires_initial_scene = !self.advanced_mode && !self.scenes.is_empty();
+        match self
+            .battle
+            .initial_hud_read_gate(requires_initial_scene, screen_scene, now)
+        {
+            HudReadGate::Ready => {}
+            HudReadGate::Waiting { .. } => {
+                self.emit("Battle", "等待识别当前战斗场次…");
+                return Ok(());
+            }
+            HudReadGate::TimedOut => {
+                return Err("战斗场次识别超时，自动化已停止。".into());
+            }
+        }
         match post_attack_hud_read_gate(
             self.advanced_mode,
             attack_returned_after_submit,
             screen_scene,
             self.battle.post_attack_hud_wait_started_at(),
-            Instant::now(),
-            POST_ATTACK_HUD_READ_TIMEOUT,
+            now,
+            BATTLE_HUD_READ_TIMEOUT,
         ) {
-            PostAttackHudReadGate::Ready => {
+            HudReadGate::Ready => {
                 if attack_returned_after_submit {
-                    self.battle
-                        .transition(BattleFlowEvent::PostAttackHudResolved);
+                    self.transition_battle_flow(BattleFlowEvent::PostAttackHudResolved);
                 }
             }
-            PostAttackHudReadGate::Waiting { started_at } => {
-                self.battle
-                    .transition(BattleFlowEvent::PostAttackHudWaitStarted { at: started_at });
+            HudReadGate::Waiting { started_at } => {
+                self.transition_battle_flow(BattleFlowEvent::PostAttackHudWaitStarted {
+                    at: started_at,
+                });
                 self.emit("Battle", "等待读取 Battle HUD…");
                 return Ok(());
             }
-            PostAttackHudReadGate::TimedOut => {
-                self.battle
-                    .transition(BattleFlowEvent::PostAttackHudResolved);
+            HudReadGate::TimedOut => {
+                #[cfg(dev)]
+                self.battle_trace.hud_timed_out();
+                self.transition_battle_flow(BattleFlowEvent::PostAttackHudResolved);
                 self.emit("Battle", "Battle HUD 读取超时，沿用当前 Turn 推进逻辑");
             }
         }
+        #[cfg(dev)]
+        self.battle_trace.record_scene(screen_scene);
         let scene_m = screen_scene.map(|(m, _)| m);
 
         // Decide what to do based on (prior scene, fresh read). See
@@ -745,7 +893,7 @@ impl Runner {
         if !self.tap_attack_button()? {
             return Ok(());
         }
-        thread::sleep(ACTION_DELAY);
+        battle_step!(self, "battle.poll_wait", thread::sleep(ACTION_DELAY));
         Ok(())
     }
 }

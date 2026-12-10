@@ -40,6 +40,7 @@ pub(super) enum SidecarCommand {
     ReadEnhancementCurrentLevel,
     RecognizeStrips,
     ReadRegionLuma,
+    RecognizeOwnedGrandCe,
     ReleaseOcr,
     SetDigitRecognitionMode,
     SetSequenceRecognitionMode,

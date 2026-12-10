@@ -524,6 +524,30 @@ pub struct CommandCardMatch {
     pub support_icon_score: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub support_icon_region: Option<NormRect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_code: Option<CommandCodeMatch>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CommandCodeMatch {
+    pub id: u32,
+    pub score: f64,
+    pub region: NormRect,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct CommandCodeTemplates {
+    pub(crate) directory: std::path::PathBuf,
+    pub(crate) ids: Vec<u32>,
+    pub(crate) revision: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CommandCardRead {
+    pub(crate) cards: Vec<CommandCardMatch>,
+    #[serde(default)]
+    pub(crate) loaded_command_code_ids: Vec<u32>,
 }
 
 /// Result of NP-readiness detection for a single Noble Phantasm card slot.
@@ -926,8 +950,13 @@ pub enum Screen {
     MasterMissionUpdate,
     InterludeUnlocked,
     RankUpQuest,
+    InterludeList,
+    InterludeMap,
+    InterludeStory,
+    InterludeCompletion,
     TeamConfirm,
     TeamChange,
+    OwnedGrandCePopup,
     SupportSelect,
     ServantSelect,
     Battle,
@@ -952,6 +981,7 @@ pub(super) const BATTLE_DETECTION_SCREENS: &[&str] = &[
     "RankUpQuest",
     "TeamConfirm",
     "TeamChange",
+    "OwnedGrandCePopup",
     "SupportSelect",
     "ServantSelect",
     "Battle",
@@ -1044,8 +1074,13 @@ impl std::fmt::Display for Screen {
             Self::MasterMissionUpdate => write!(f, "MasterMissionUpdate"),
             Self::InterludeUnlocked => write!(f, "InterludeUnlocked"),
             Self::RankUpQuest => write!(f, "RankUpQuest"),
+            Self::InterludeList => write!(f, "InterludeList"),
+            Self::InterludeMap => write!(f, "InterludeMap"),
+            Self::InterludeStory => write!(f, "InterludeStory"),
+            Self::InterludeCompletion => write!(f, "InterludeCompletion"),
             Self::TeamConfirm => write!(f, "TeamConfirm"),
             Self::TeamChange => write!(f, "TeamChange"),
+            Self::OwnedGrandCePopup => write!(f, "OwnedGrandCePopup"),
             Self::SupportSelect => write!(f, "SupportSelect"),
             Self::ServantSelect => write!(f, "ServantSelect"),
             Self::Battle => write!(f, "Battle"),
@@ -1093,8 +1128,13 @@ impl FromStr for Screen {
             "MasterMissionUpdate" => Self::MasterMissionUpdate,
             "InterludeUnlocked" => Self::InterludeUnlocked,
             "RankUpQuest" => Self::RankUpQuest,
+            "InterludeList" => Self::InterludeList,
+            "InterludeMap" => Self::InterludeMap,
+            "InterludeStory" => Self::InterludeStory,
+            "InterludeCompletion" => Self::InterludeCompletion,
             "TeamConfirm" => Self::TeamConfirm,
             "TeamChange" => Self::TeamChange,
+            "OwnedGrandCePopup" => Self::OwnedGrandCePopup,
             "SupportSelect" => Self::SupportSelect,
             "ServantSelect" => Self::ServantSelect,
             "Battle" => Self::Battle,

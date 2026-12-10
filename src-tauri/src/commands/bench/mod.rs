@@ -20,7 +20,6 @@ use cases::{case_by_id, preset_by_id, preset_contains_device_input, BenchCtx, Ca
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter};
 
 pub(crate) const EVENT_NAME: &str = "bench-run-event";
 const MAX_RUNS: usize = 10;
@@ -134,7 +133,7 @@ fn now_ms() -> u64 {
 }
 
 fn emit(
-    app: &AppHandle,
+    app: &crate::ProfileApp,
     state: &BenchState,
     report: Option<BenchCaseReport>,
     summary: Option<BenchRunSummary>,
@@ -182,41 +181,43 @@ pub(crate) fn bench_list_presets() -> Vec<BenchPresetInfo> {
 }
 
 #[tauri::command]
-pub(crate) fn bench_get_status(state: tauri::State<'_, BenchState>) -> BenchStatus {
+pub(crate) fn bench_get_status(state: crate::ProfileState<BenchState>) -> BenchStatus {
     state.snapshot()
 }
 
 #[tauri::command]
-pub(crate) fn bench_get_runs(state: tauri::State<'_, BenchState>) -> Vec<BenchRunSummary> {
+pub(crate) fn bench_get_runs(state: crate::ProfileState<BenchState>) -> Vec<BenchRunSummary> {
     state.runs.lock().map(|runs| runs.clone()).unwrap_or_default()
 }
 
 #[tauri::command]
-pub(crate) fn bench_clear_runs(state: tauri::State<'_, BenchState>) {
+pub(crate) fn bench_clear_runs(state: crate::ProfileState<BenchState>) {
     if let Ok(mut runs) = state.runs.lock() {
         runs.clear();
     }
 }
 
 #[tauri::command]
-pub(crate) fn bench_cancel(state: tauri::State<'_, BenchState>) {
+pub(crate) fn bench_cancel(state: crate::ProfileState<BenchState>) {
     state.cancel.store(true, Ordering::Relaxed);
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bench_run_preset(
-    app: AppHandle,
+    app: crate::ProfileApp,
     preset_id: String,
     allow_device_input: bool,
-    bench_state: tauri::State<'_, BenchState>,
-    debug_state: tauri::State<'_, DebugSidecar>,
-    adb_settings_state: tauri::State<'_, Mutex<AdbDeviceSettings>>,
-    server_state: tauri::State<'_, Mutex<Server>>,
-    handle_state: tauri::State<'_, Mutex<RunnerHandle>>,
-    enhancement_handle_state: tauri::State<'_, Mutex<EnhancementRunnerHandle>>,
-    ce_enhancement_handle_state: tauri::State<'_, Mutex<CraftEssenceEnhancementRunnerHandle>>,
-    friend_point_summon_handle_state: tauri::State<'_, Mutex<FriendPointSummonRunnerHandle>>,
+    bench_state: crate::ProfileState<BenchState>,
+    debug_state: crate::ProfileState<DebugSidecar>,
+    adb_settings_state: crate::ProfileState<Mutex<AdbDeviceSettings>>,
+    server_state: crate::ProfileState<Mutex<Server>>,
+    handle_state: crate::ProfileState<Mutex<RunnerHandle>>,
+    enhancement_handle_state: crate::ProfileState<Mutex<EnhancementRunnerHandle>>,
+    ce_enhancement_handle_state: crate::ProfileState<Mutex<CraftEssenceEnhancementRunnerHandle>>,
+    friend_point_summon_handle_state: crate::ProfileState<
+        Mutex<FriendPointSummonRunnerHandle>,
+    >,
 ) -> Result<(), String> {
     if bench_state.snapshot().running {
         return Err("测试任务正在运行中".into());
@@ -283,7 +284,7 @@ pub(crate) fn bench_run_preset(
 
 #[allow(clippy::too_many_arguments)]
 fn run_preset(
-    app: AppHandle,
+    app: crate::ProfileApp,
     preset_id: String,
     preset_name: String,
     specs: Vec<&'static CaseSpec>,

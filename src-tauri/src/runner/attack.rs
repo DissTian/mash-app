@@ -136,6 +136,10 @@ pub(crate) fn command_cards_visible(cards: &[CommandCardMatch]) -> bool {
             .all(|card| card.suit.is_some() && card.icon_region.is_some())
 }
 
+pub(crate) fn should_wait_for_command_card_presentation(mode: NoblePhantasmDetectionMode) -> bool {
+    mode != NoblePhantasmDetectionMode::Card
+}
+
 /// Return only command cards that can currently act. Unable-to-act cards stay
 /// outside the priority pool and are considered only by the final positional
 /// fallback when fewer than three actionable picks exist.
@@ -423,6 +427,21 @@ fn advanced_rule_requires_np_recognition(rule: &AdvancedRule) -> bool {
                 .as_deref()
                 .is_some_and(priority_card_is_np)
         })
+}
+
+pub(crate) fn grand_card_strategy_for_attack<'a>(
+    scene: &'a AdvancedBattleScene,
+    prepared_turn_count: usize,
+    project_strategy: &'a GrandCardStrategy,
+) -> &'a GrandCardStrategy {
+    // Startup arms Turn 1; after the last preparation, keep its attack strategy.
+    let turn_index = prepared_turn_count.saturating_sub(1);
+    scene
+        .turns
+        .get(turn_index)
+        .or_else(|| scene.turns.last())
+        .and_then(|turn| turn.grand_card_strategy.as_ref())
+        .unwrap_or(project_strategy)
 }
 
 pub(crate) fn advanced_scene_requires_np_recognition(

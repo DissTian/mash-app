@@ -73,6 +73,7 @@ fn decode_entry(text: &str) -> Result<ConfigExportEntry, String> {
             scene.turns.push(AdvancedBattleTurn {
                 id: uuid::Uuid::new_v4().to_string(),
                 actions: std::mem::take(&mut scene.startup_actions),
+                grand_card_strategy: None,
             });
         }
     }
@@ -178,6 +179,12 @@ fn code_from_entry(entry: &ConfigExportEntry) -> Result<String, String> {
     let mut value = serde_json::to_value(entry).map_err(|error| error.to_string())?;
     let project = value["project"].clone();
     super::member_references::canonicalize_member_metadata(&mut value, &project, false)?;
+    for slot in value["project"]["slots"].as_array_mut().into_iter().flatten() {
+        if let Some(fields) = slot.as_object_mut() {
+            fields.remove("ownedCraftEssenceMlb");
+            fields.remove("ownedGrandCraftEssenceMlb");
+        }
+    }
     let code = transport::encode(&value)?;
     // Export must not produce a code this version cannot read. Also check
     // referenced metadata before the user sends it to another installation.
@@ -187,13 +194,13 @@ fn code_from_entry(entry: &ConfigExportEntry) -> Result<String, String> {
 
 #[tauri::command]
 pub(crate) async fn create_formation_share(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     project_id: String,
 ) -> Result<FormationShareCode, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let snapshot = {
             let _guard = app.state::<ProjectStoreLock>().inner().lock()?;
-            snapshot_from_root(&app_data_dir(&app), &project_id)?
+            snapshot_from_root(&profile_data_dir(&app), &project_id)?
         };
         let code = code_from_entry(&snapshot)?;
         let copied = app.clipboard().write_text(code.clone()).is_ok();
@@ -209,7 +216,7 @@ pub(crate) async fn create_formation_share(
 
 #[tauri::command]
 pub(crate) async fn preview_formation_share(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     text: String,
 ) -> Result<FormationSharePreview, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -249,7 +256,7 @@ pub(crate) async fn preview_formation_share(
 
 #[tauri::command]
 pub(crate) fn discard_formation_share_preview(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     preview_token: String,
 ) -> Result<(), String> {
     app.state::<FormationSharePreviews>()
@@ -262,7 +269,7 @@ pub(crate) fn discard_formation_share_preview(
 
 #[tauri::command]
 pub(crate) async fn import_formation_share(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     preview_token: String,
     name: String,
     group_id: Option<String>,
@@ -272,7 +279,7 @@ pub(crate) async fn import_formation_share(
         let mut pending = state.0.lock().map_err(|e| e.to_string())?;
         let _guard = app.state::<ProjectStoreLock>().inner().lock()?;
         import_preview_from_root(
-            &app_data_dir(&app),
+            &profile_data_dir(&app),
             &mut pending,
             &preview_token,
             name,

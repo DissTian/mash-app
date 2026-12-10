@@ -1,11 +1,10 @@
-//! Debug-only settings persistence and IPC commands.
+//! Application debug settings persistence and IPC commands for dev and Beta builds.
 
 use super::update_persisted_state;
-use crate::paths::app_data_dir;
+use crate::paths::profile_data_dir;
 use crate::storage::{read_json_or_default, write_json_atomic};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Mutex;
-use tauri::Manager;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,23 +44,34 @@ pub struct DebugSettings {
     pub simulate_stuck_attack_selection: bool,
 }
 
-fn debug_settings_path(app: &tauri::AppHandle) -> PathBuf {
-    app_data_dir(app).join("debug_settings.json")
+pub(crate) fn load_debug_settings(root: &Path) -> Result<DebugSettings, String> {
+    load_profile_debug_settings(root, current_build_allows_debug_settings())
 }
 
-pub(crate) fn load_debug_settings(app: &tauri::AppHandle) -> Result<DebugSettings, String> {
-    let path = debug_settings_path(app);
+fn load_profile_debug_settings(
+    root: &Path,
+    allow_debug_settings: bool,
+) -> Result<DebugSettings, String> {
+    let path = root.join("debug_settings.json");
     let settings = read_json_or_default(&path, "调试设置")?;
-    Ok(debug_settings_for_current_build(settings))
+    Ok(debug_settings_for_runtime(settings, allow_debug_settings))
 }
 
-fn save_debug_settings(app: &tauri::AppHandle, settings: &DebugSettings) -> Result<(), String> {
-    let path = debug_settings_path(app);
+fn save_debug_settings(root: &Path, settings: &DebugSettings) -> Result<(), String> {
+    let path = root.join("debug_settings.json");
     write_json_atomic(&path, settings, "调试设置")
 }
 
-fn debug_settings_for_current_build(settings: DebugSettings) -> DebugSettings {
-    debug_settings_for_runtime(settings, cfg!(debug_assertions))
+fn current_build_allows_debug_settings() -> bool {
+    build_allows_debug_settings(cfg!(debug_assertions), env!("CARGO_PKG_VERSION_PRE"))
+}
+
+fn build_allows_debug_settings(debug_assertions: bool, prerelease: &str) -> bool {
+    debug_assertions
+        || prerelease.strip_prefix("beta.").is_some_and(|build| {
+            matches!(build.as_bytes().first(), Some(b'1'..=b'9'))
+                && build.bytes().all(|digit| digit.is_ascii_digit())
+        })
 }
 
 fn debug_settings_for_runtime(
@@ -76,29 +86,48 @@ fn debug_settings_for_runtime(
 }
 
 fn update_debug_settings(
-    app: &tauri::AppHandle,
+    app: &crate::ProfileApp,
     state: &Mutex<DebugSettings>,
+    update: impl FnOnce(&mut DebugSettings),
+) -> Result<DebugSettings, String> {
+    update_profile_debug_settings(
+        &profile_data_dir(app),
+        state,
+        current_build_allows_debug_settings(),
+        update,
+    )
+}
+
+fn update_profile_debug_settings(
+    root: &Path,
+    state: &Mutex<DebugSettings>,
+    allow_debug_settings: bool,
     update: impl FnOnce(&mut DebugSettings),
 ) -> Result<DebugSettings, String> {
     update_persisted_state(
         state,
         |settings| {
             update(settings);
-            *settings = debug_settings_for_current_build(*settings);
+            *settings = debug_settings_for_runtime(*settings, allow_debug_settings);
         },
-        |settings| save_debug_settings(app, settings),
+        |settings| save_debug_settings(root, settings),
     )
 }
 
 #[tauri::command]
-pub(crate) fn get_debug_settings(state: tauri::State<'_, Mutex<DebugSettings>>) -> DebugSettings {
-    debug_settings_for_current_build(*state.lock().unwrap())
+pub(crate) fn get_debug_settings(
+    state: crate::ProfileState<Mutex<DebugSettings>>,
+) -> DebugSettings {
+    debug_settings_for_runtime(
+        *state.lock().unwrap(),
+        current_build_allows_debug_settings(),
+    )
 }
 
 #[tauri::command]
 pub(crate) fn set_auto_capture_battle_result_loot(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, Mutex<DebugSettings>>,
+    app: crate::ProfileApp,
+    state: crate::ProfileState<Mutex<DebugSettings>>,
     value: bool,
 ) -> Result<DebugSettings, String> {
     update_debug_settings(&app, state.inner(), |settings| {
@@ -164,8 +193,8 @@ fn debug_settings_with_simulate_stuck_attack_selection(
 
 #[tauri::command]
 pub(crate) fn set_auto_capture_battle_before_attack(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, Mutex<DebugSettings>>,
+    app: crate::ProfileApp,
+    state: crate::ProfileState<Mutex<DebugSettings>>,
     value: bool,
 ) -> Result<DebugSettings, String> {
     update_debug_settings(&app, state.inner(), |settings| {
@@ -175,8 +204,8 @@ pub(crate) fn set_auto_capture_battle_before_attack(
 
 #[tauri::command]
 pub(crate) fn set_image_recognition_debug_mode(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, Mutex<DebugSettings>>,
+    app: crate::ProfileApp,
+    state: crate::ProfileState<Mutex<DebugSettings>>,
     value: ImageRecognitionDebugMode,
 ) -> Result<DebugSettings, String> {
     update_debug_settings(&app, state.inner(), |settings| {
@@ -186,8 +215,8 @@ pub(crate) fn set_image_recognition_debug_mode(
 
 #[tauri::command]
 pub(crate) fn set_sequence_recognition_debug_mode(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, Mutex<DebugSettings>>,
+    app: crate::ProfileApp,
+    state: crate::ProfileState<Mutex<DebugSettings>>,
     value: ImageRecognitionDebugMode,
 ) -> Result<DebugSettings, String> {
     update_debug_settings(&app, state.inner(), |settings| {
@@ -197,8 +226,8 @@ pub(crate) fn set_sequence_recognition_debug_mode(
 
 #[tauri::command]
 pub(crate) fn set_auto_capture_skill_use_probe(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, Mutex<DebugSettings>>,
+    app: crate::ProfileApp,
+    state: crate::ProfileState<Mutex<DebugSettings>>,
     value: bool,
 ) -> Result<DebugSettings, String> {
     update_debug_settings(&app, state.inner(), |settings| {
@@ -208,8 +237,8 @@ pub(crate) fn set_auto_capture_skill_use_probe(
 
 #[tauri::command]
 pub(crate) fn set_auto_capture_unrecognized_critical_chance(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, Mutex<DebugSettings>>,
+    app: crate::ProfileApp,
+    state: crate::ProfileState<Mutex<DebugSettings>>,
     value: bool,
 ) -> Result<DebugSettings, String> {
     update_debug_settings(&app, state.inner(), |settings| {
@@ -219,8 +248,8 @@ pub(crate) fn set_auto_capture_unrecognized_critical_chance(
 
 #[tauri::command]
 pub(crate) fn set_simulate_stuck_attack_selection(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, Mutex<DebugSettings>>,
+    app: crate::ProfileApp,
+    state: crate::ProfileState<Mutex<DebugSettings>>,
     value: bool,
 ) -> Result<DebugSettings, String> {
     update_debug_settings(&app, state.inner(), |settings| {
@@ -233,7 +262,7 @@ fn take_simulate_stuck_attack_selection(
     persist: impl FnOnce(&DebugSettings) -> Result<(), String>,
 ) -> Result<bool, String> {
     let mut guard = state.lock().unwrap();
-    let current = debug_settings_for_current_build(*guard);
+    let current = debug_settings_for_runtime(*guard, current_build_allows_debug_settings());
     if !current.simulate_stuck_attack_selection {
         return Ok(false);
     }
@@ -245,12 +274,12 @@ fn take_simulate_stuck_attack_selection(
 }
 
 pub(crate) fn consume_simulate_stuck_attack_selection(
-    app: &tauri::AppHandle,
+    app: &crate::ProfileApp,
 ) -> Result<bool, String> {
-    let state = app
-        .try_state::<Mutex<DebugSettings>>()
-        .ok_or_else(|| "调试设置尚未初始化".to_string())?;
-    take_simulate_stuck_attack_selection(state.inner(), |next| save_debug_settings(app, next))
+    let state = app.state::<Mutex<DebugSettings>>();
+    take_simulate_stuck_attack_selection(state.inner(), |next| {
+        save_debug_settings(&profile_data_dir(app), next)
+    })
 }
 
 #[cfg(test)]

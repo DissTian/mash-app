@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithTheme } from "../../../test/renderWithTheme";
 import { DebugPage, type DebugPageProps } from "../DebugPage";
@@ -60,8 +60,8 @@ const CRAFT_ESSENCES: CraftEssence[] = [
 ];
 
 describe("DebugPage", () => {
-  // The page remembers its last view/inputs in localStorage; clear it so one
-  // test switching to the canvas view cannot change another test's start state.
+  // The page remembers its last view/inputs via backend preferences; clear the
+  // legacy localStorage keys so one test cannot change another test's start state.
   beforeEach(() => {
     try {
       window.localStorage?.removeItem("mash.debugPagePrefs.v1");
@@ -75,12 +75,15 @@ describe("DebugPage", () => {
     renderWithTheme(
       <DebugPage
         onBack={() => {}}
+        server="CN"
+        assetRevision={0}
         servants={SERVANTS}
         craftEssences={CRAFT_ESSENCES}
         defaultCardServantIds={[]}
         {...extraProps}
       />
     );
+    return screen.findByRole("button", { name: "截取画面" });
   }
 
   function mockDebugPageBootstrap(
@@ -95,6 +98,8 @@ describe("DebugPage", () => {
           return [];
         case "debug_get_runner_coordinates":
           return { groups: [] };
+        case "get_command_codes":
+          return (await handler(cmd, args)) ?? { status: "ready", entries: [] };
         default:
           return handler(cmd, args);
       }
@@ -104,7 +109,7 @@ describe("DebugPage", () => {
   it("offers the digit-region toggle only in the canvas view", async () => {
     mockDebugPageBootstrap(() => null);
     const user = userEvent.setup();
-    renderDebugPage();
+    await renderDebugPage();
 
     // The standalone 数字识别区域 row was removed; the trigger lives in the
     // coordinate-overlay bar under the canvas, so the tools view has none.
@@ -118,6 +123,41 @@ describe("DebugPage", () => {
 
     await user.click(screen.getByRole("button", { name: "工具" }));
     expect(screen.queryByRole("checkbox", { name: "数字取值位置" })).toBeNull();
+  });
+
+  it("loads the current account's debug preferences without inheriting the legacy browser values", async () => {
+    // jsdom's opaque origin has no localStorage; provide one just for this test
+    // so the legacy value exists but must still be ignored.
+    const legacyStore = new Map<string, string>([[
+      "mash.debugPagePrefs.v1",
+      JSON.stringify({ showDigitRecognitionRegions: true }),
+    ]]);
+    const originalStorage = Object.getOwnPropertyDescriptor(window, "localStorage");
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (key: string) => legacyStore.get(key) ?? null,
+        setItem: (key: string, value: string) => { legacyStore.set(key, value); },
+        removeItem: (key: string) => { legacyStore.delete(key); },
+      },
+    });
+    try {
+      mockDebugPageBootstrap((cmd) => cmd === "load_debug_page_preferences"
+        ? { saved: null, useLegacyPreferences: false }
+        : undefined);
+      const user = userEvent.setup();
+      await renderDebugPage();
+      // 数字取值位置 only lives in the canvas view; the legacy browser value
+      // must not turn it on for this account.
+      await user.click(screen.getByRole("button", { name: "调试画面" }));
+      expect(screen.getByRole("checkbox", { name: "数字取值位置" })).not.toBeChecked();
+    } finally {
+      if (originalStorage) {
+        Object.defineProperty(window, "localStorage", originalStorage);
+      } else {
+        delete (window as { localStorage?: Storage }).localStorage;
+      }
+    }
   });
 
   it("renders live scrcpy frames as data URLs for dynamic preview", async () => {
@@ -136,7 +176,7 @@ describe("DebugPage", () => {
       return null;
     });
 
-    renderDebugPage();
+    await renderDebugPage();
 
     await user.click(screen.getByRole("button", { name: "动态读取画面" }));
     const img = await screen.findByRole("img", { name: "screenshot" });
@@ -161,7 +201,7 @@ describe("DebugPage", () => {
       return null;
     });
 
-    renderDebugPage();
+    await renderDebugPage();
 
     await user.click(screen.getByRole("button", { name: "动态读取画面" }));
     await screen.findByRole("img", { name: "screenshot" });
@@ -212,7 +252,7 @@ describe("DebugPage", () => {
       return null;
     });
 
-    renderDebugPage();
+    await renderDebugPage();
 
     await user.click(screen.getByRole("button", { name: "动态检测宝具" }));
 
@@ -229,7 +269,7 @@ describe("DebugPage", () => {
 
   it("selects command-card candidates by searchable Chinese servant name", async () => {
     const user = userEvent.setup();
-    renderDebugPage();
+    await renderDebugPage();
 
     await user.click(screen.getByRole("button", { name: "添加从者" }));
     await user.type(screen.getByPlaceholderText("搜索从者名称..."), "梅");
@@ -315,7 +355,7 @@ describe("DebugPage", () => {
           return null;
       }
     });
-    renderDebugPage();
+    await renderDebugPage();
 
     await user.click(
       await screen.findByRole("button", { name: "选择模板 key" })
@@ -363,7 +403,7 @@ describe("DebugPage", () => {
           return null;
       }
     });
-    renderDebugPage();
+    await renderDebugPage();
     await user.click(screen.getByRole("button", { name: "调试画面" }));
 
     const group = await screen.findByRole("checkbox", { name: "战斗" });
@@ -377,7 +417,7 @@ describe("DebugPage", () => {
 
   it("selects the optional support craft essence by searchable name", async () => {
     const user = userEvent.setup();
-    renderDebugPage();
+    await renderDebugPage();
 
     await user.click(screen.getByRole("button", { name: "设置" }));
     await user.click(screen.getByRole("button", { name: "配置助战礼装" }));
@@ -449,7 +489,7 @@ describe("DebugPage", () => {
       return null;
     });
 
-    renderDebugPage();
+    await renderDebugPage();
 
     await user.click(screen.getByRole("button", { name: "选择助战从者" }));
     await user.type(
@@ -533,7 +573,7 @@ describe("DebugPage", () => {
       return null;
     });
 
-    renderDebugPage();
+    await renderDebugPage();
 
     await user.click(screen.getByRole("button", { name: "选择助战从者" }));
     await user.type(
@@ -551,10 +591,9 @@ describe("DebugPage", () => {
         expect.objectContaining({ releaseOcr: true })
       )
     );
-
   });
 
-  it("includes the support marker in command-card debug summaries", async () => {
+  it("includes card colors, owners, support markers, and portrait similarity in debug summaries", async () => {
     const user = userEvent.setup();
     mockDebugPageBootstrap((cmd) => {
       if (cmd === "debug_capture") {
@@ -566,7 +605,7 @@ describe("DebugPage", () => {
         };
       }
       if (cmd === "debug_find_command_cards") {
-        return [
+        return { cards: [
           {
             slot: 1,
             x: 0.3,
@@ -580,19 +619,173 @@ describe("DebugPage", () => {
             isSupport: true,
             isStunned: true,
           },
-        ];
+          {
+            slot: 2,
+            x: 0.5,
+            y: 0.6,
+            cardRegion: { x: 0.4, y: 0.46, w: 0.2, h: 0.4 },
+            faceRegion: { x: 0.44, y: 0.55, w: 0.1, h: 0.14 },
+            suit: "q",
+            isStunned: false,
+          },
+        ], checks: [], screen: "attack" };
       }
       return null;
     });
 
-    renderDebugPage();
+    await renderDebugPage();
 
     await user.click(screen.getByRole("button", { name: "截取画面" }));
     await user.click(screen.getByRole("button", { name: "识别指令卡" }));
 
-    expect(
-      await screen.findByText(/C2:a 150@1\(0.88\) \[S\] \[无法行动\]/)
-    ).toBeInTheDocument();
+    const summary = await screen.findByText(/识别到 2 张指令卡/);
+    expect(summary.textContent).toBe(
+      "识别到 2 张指令卡\nC2 蓝卡 · 梅林 · 助战 · 无法行动 · 头像模板 1 · 头像相似度 0.88\nC3 绿卡 · 未识别从者",
+    );
+  });
+
+  it("verifies multiple configured command cards and drops a stale response after editing", async () => {
+    const user = userEvent.setup();
+    const red = { servantId: 150, suit: "b", commandCodeId: 8400120 };
+    const green = { servantId: 150, suit: "q", commandCodeId: 8400140 };
+    const region = { x: 0.2, y: 0.46, w: 0.2, h: 0.4 };
+    const result = {
+      cards: [{
+        slot: 1, x: 0.3, y: 0.6, cardRegion: region, faceRegion: region,
+        suit: "b", servantId: 150, critChance: 70, isStunned: false,
+        commandCode: { id: red.commandCodeId, score: 0.94, region },
+      }, {
+        slot: 2, x: 0.5, y: 0.6, cardRegion: region, faceRegion: region,
+        suit: "q", isStunned: true,
+        commandCode: { id: green.commandCodeId, score: 0.91, region },
+      }],
+      checks: [
+        { condition: red, templateAvailable: true, matchedSlots: [1], unconfirmedOwnerSlots: [] },
+        { condition: green, templateAvailable: true, matchedSlots: [], unconfirmedOwnerSlots: [2] },
+      ],
+      screen: "attack",
+    };
+    let checksStarted = 0;
+    let resolveLate: (value: typeof result) => void = () => {};
+    const late = new Promise<typeof result>((resolve) => { resolveLate = resolve; });
+    mockDebugPageBootstrap((cmd) => {
+      if (cmd === "get_command_codes") return {
+        status: "ready",
+        entries: [
+          { id: red.commandCodeId, collectionNo: 12, name: "第一位从者" },
+          { id: green.commandCodeId, collectionNo: 14, name: "人理的纹章" },
+        ],
+      };
+      if (cmd === "debug_capture") return { imagePath: "/tmp/debug.png", screen: "Attack", score: 0.95 };
+      if (cmd === "debug_find_command_cards") return checksStarted++ === 0 ? result : late;
+      return null;
+    });
+    await renderDebugPage();
+
+    await user.click(screen.getByRole("button", { name: "选择条件从者" }));
+    await user.click(screen.getByRole("option", { name: /梅林/ }));
+    await user.click(screen.getByRole("combobox", { name: "选择纹章" }));
+    await user.click(await screen.findByRole("option", { name: /第一位从者/ }));
+    await user.click(screen.getByRole("button", { name: "添加条件" }));
+    await user.click(screen.getByRole("combobox", { name: "条件卡色" }));
+    await user.click(await screen.findByRole("option", { name: "绿卡" }));
+    await user.click(screen.getByRole("combobox", { name: "选择纹章" }));
+    await user.click(await screen.findByRole("option", { name: /人理的纹章/ }));
+    await user.click(screen.getByRole("button", { name: "添加条件" }));
+    await user.click(screen.getByRole("button", { name: "截取画面" }));
+    await user.click(screen.getByRole("button", { name: "识别指令卡" }));
+
+    expect(await screen.findByText("找到 · C2")).toBeInTheDocument();
+    expect(screen.getByText("无法确认从者 · C3")).toBeInTheDocument();
+    expect(screen.queryByText("未找到")).not.toBeInTheDocument();
+    expect(screen.getByText(/暴击 70%/)).toBeInTheDocument();
+    const summary = screen.getByText(/识别到 2 张指令卡/);
+    expect(summary.textContent).toContain("C2 红卡 · 梅林 · 纹章 第一位从者 · 纹章相似度 0.94");
+    expect(summary.textContent).toContain("C3 绿卡 · 未识别从者 · 无法行动 · 纹章 人理的纹章 · 纹章相似度 0.91 · 无法确认从者");
+    expect(invoke).toHaveBeenCalledWith("debug_find_command_cards", {
+      servantIds: [], conditions: [red, green],
+    });
+
+    // Command-code badges are coordinate overlays drawn on the canvas view.
+    await user.click(screen.getByRole("button", { name: "调试画面" }));
+    expect(screen.getByRole("img", { name: "C2 纹章命中" })).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "C3 纹章候选" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "工具" }));
+
+    await user.click(screen.getByRole("button", { name: "识别指令卡" }));
+    await user.click(screen.getByRole("button", { name: "移除条件 1" }));
+    await act(async () => { resolveLate(result); });
+    expect(screen.queryByText("找到 · C2")).not.toBeInTheDocument();
+    expect(screen.getByText("待验证")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "调试画面" }));
+    expect(screen.queryByRole("img", { name: "C2 纹章命中" })).not.toBeInTheDocument();
+  });
+
+  it("gives version-specific catalog recovery and retries without leaving the debug page", async () => {
+    const user = userEvent.setup();
+    let attempts = 0;
+    mockDebugPageBootstrap((cmd) => {
+      if (cmd !== "get_command_codes") return null;
+      attempts += 1;
+      if (attempts === 1) return { status: "missing", installedVersion: 22 };
+      if (attempts === 2) return { status: "unreadable", installedVersion: 23 };
+      if (attempts === 3) return Promise.reject(new Error("IPC unavailable"));
+      return { status: "ready", entries: [{ id: 8400120, collectionNo: 12, name: "第一位从者" }] };
+    });
+    await renderDebugPage();
+
+    expect(await screen.findByText(/缺少纹章目录.*v22→v23/)).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "选择纹章" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "重试读取目录" }));
+    expect(await screen.findByText(/纹章目录无法读取.*已安装 v23/)).toBeInTheDocument();
+    expect(screen.queryByText(/v22→v23/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "重试读取目录" }));
+    expect(await screen.findByText("无法获取纹章目录。")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "重试读取目录" }));
+    await user.click(screen.getByRole("combobox", { name: "选择纹章" }));
+    expect(await screen.findByRole("option", { name: /第一位从者/ })).toBeInTheDocument();
+  });
+
+  it.each([
+    { captured: "Battle", outcome: "other", notice: "请重新截取选卡画面。", status: "待验证" },
+    { captured: "Unknown", outcome: "unknown", notice: "无法确认画面类型，请手动检查或重新截图。", status: "待手动确认" },
+    { captured: "Attack", outcome: "attack", notice: null, status: "未找到" },
+  ])("diagnoses a $captured screenshot without inventing match results", async ({ captured, outcome, notice, status }) => {
+    const user = userEvent.setup();
+    const condition = { servantId: 150, suit: "b", commandCodeId: 8400120 };
+    const region = { x: 0.2, y: 0.46, w: 0.2, h: 0.4 };
+    mockDebugPageBootstrap((cmd) => {
+      if (cmd === "get_command_codes") {
+        return { status: "ready", entries: [{ id: 8400120, collectionNo: 12, name: "第一位从者" }] };
+      }
+      if (cmd === "debug_capture") return { imagePath: "/tmp/debug.png", screen: captured, score: 0.95 };
+      if (cmd === "debug_find_command_cards") {
+        return {
+          screen: outcome,
+          cards: outcome === "other" ? [] : [{
+            slot: 0, x: 0.3, y: 0.6, cardRegion: region, faceRegion: region, suit: "b", isStunned: false,
+          }],
+          checks: outcome === "other" ? [] : [{
+            condition, templateAvailable: true, matchedSlots: [], unconfirmedOwnerSlots: [],
+          }],
+        };
+      }
+      return null;
+    });
+    await renderDebugPage();
+
+    await user.click(screen.getByRole("button", { name: "选择条件从者" }));
+    await user.click(await screen.findByRole("option", { name: /梅林/ }));
+    await user.click(screen.getByRole("combobox", { name: "选择纹章" }));
+    await user.click(await screen.findByRole("option", { name: /第一位从者/ }));
+    await user.click(screen.getByRole("button", { name: "添加条件" }));
+    await user.click(screen.getByRole("button", { name: "截取画面" }));
+    await user.click(screen.getByRole("button", { name: "识别指令卡" }));
+
+    if (notice) expect(await screen.findByText(notice)).toBeInTheDocument();
+    expect(await screen.findByText(status)).toBeInTheDocument();
+    if (outcome !== "attack") expect(screen.queryByText("未找到")).not.toBeInTheDocument();
+    if (outcome !== "other") expect(screen.getByText(/识别到 1 张指令卡/)).toBeInTheDocument();
   });
 
   it("prints the raw template match center after a successful probe", async () => {
@@ -627,7 +820,7 @@ describe("DebugPage", () => {
       }
     });
 
-    renderDebugPage();
+    await renderDebugPage();
 
     await user.click(screen.getByRole("button", { name: "截取画面" }));
     await user.click(screen.getByRole("button", { name: "选择模板 key" }));
@@ -648,7 +841,7 @@ describe("DebugPage", () => {
   it("switches between the embedded canvas and the option rows", async () => {
     mockDebugPageBootstrap(() => null);
     const user = userEvent.setup();
-    renderDebugPage();
+    await renderDebugPage();
 
     const body = () =>
       document.querySelector(".debug-body") as HTMLElement | null;
@@ -676,7 +869,7 @@ describe("DebugPage", () => {
       return null;
     });
     const user = userEvent.setup();
-    renderDebugPage();
+    await renderDebugPage();
 
     const body = () =>
       document.querySelector(".debug-body") as HTMLElement | null;
@@ -701,7 +894,7 @@ describe("DebugPage", () => {
         : null,
     );
     const user = userEvent.setup();
-    renderDebugPage();
+    await renderDebugPage();
 
     await user.click(screen.getByRole("button", { name: "截取画面" }));
 
@@ -763,7 +956,7 @@ describe("DebugPage", () => {
       cmd === "debug_find_enhancement_servant" ? matchResult : null,
     );
     const user = userEvent.setup();
-    renderDebugPage();
+    await renderDebugPage();
 
     await user.click(screen.getByRole("button", { name: "选择从者" }));
     await user.click(await screen.findByRole("option", { name: /梅林/ }));
@@ -810,21 +1003,25 @@ describe("DebugPage", () => {
             screenSize: { w: 1920, h: 1080 },
           };
         case "debug_find_command_cards":
-          return [
-            {
-              slot: 0,
-              x: 0.1,
-              y: 0.5,
-              cardRegion: { x: 0, y: 0.46, w: 0.2, h: 0.4 },
-              faceRegion: { x: 0.04, y: 0.55, w: 0.11, h: 0.14 },
-              suit: "a",
-              servantId: 16,
-              ascension: 1,
-              faceScore: 0.93,
-              isSupport: false,
-              isStunned: false,
-            },
-          ];
+          return {
+            cards: [
+              {
+                slot: 0,
+                x: 0.1,
+                y: 0.5,
+                cardRegion: { x: 0, y: 0.46, w: 0.2, h: 0.4 },
+                faceRegion: { x: 0.04, y: 0.55, w: 0.11, h: 0.14 },
+                suit: "a",
+                servantId: 16,
+                ascension: 1,
+                faceScore: 0.93,
+                isSupport: false,
+                isStunned: false,
+              },
+            ],
+            checks: [],
+            screen: "attack",
+          };
         case "debug_find_attack_button":
           return {
             template: "shared/battle/button_attack",
@@ -841,7 +1038,7 @@ describe("DebugPage", () => {
           return null;
       }
     });
-    renderDebugPage();
+    await renderDebugPage();
 
     await user.click(screen.getByRole("button", { name: "截取画面" }));
     await user.click(screen.getByRole("button", { name: "识别指令卡" }));
@@ -864,7 +1061,7 @@ describe("DebugPage", () => {
   it("explains an option row from its question button", async () => {
     mockDebugPageBootstrap(() => null);
     const user = userEvent.setup();
-    renderDebugPage();
+    await renderDebugPage();
 
     await user.click(
       await screen.findByRole("button", { name: "原始模板探针 功能说明" })

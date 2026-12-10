@@ -1,10 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
+import type { ComponentProps } from "react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type Event } from "@tauri-apps/api/event";
 import { renderWithTheme } from "../../../test/renderWithTheme";
 import type { Project } from "../../../types/project";
-import type { BattleRunStatus } from "../../../types/battleRunStatus";
 import { RankUpQuestPage } from "../RankUpQuestPage";
 
 const PROJECT: Project = {
@@ -70,27 +71,103 @@ function mockCommands() {
   });
 }
 
-function renderPage(battleRunStatus: BattleRunStatus | null = null) {
+function renderPage(overrides: Partial<ComponentProps<typeof RankUpQuestPage>> = {}) {
   const callbacks = {
     onProjectSelect: vi.fn(),
+    onCreateProject: vi.fn(),
+    onRenameProject: vi.fn(),
+    onDuplicateProject: vi.fn(),
+    onDeleteProject: vi.fn(),
+    onCreateProjectGroup: vi.fn(async () => {}),
+    onRenameProjectGroup: vi.fn(async () => {}),
+    onDeleteProjectGroup: vi.fn(async () => {}),
+    onMoveProjectToGroup: vi.fn(async () => {}),
+    onReorderProjectGroups: vi.fn(async () => {}),
+    onReorderProjectsInGroup: vi.fn(async () => {}),
+    onOpenProjectSettings: vi.fn(),
     onBack: vi.fn(),
     onAutomationStart: vi.fn(),
     onAutomationStartFailed: vi.fn(),
     onLogEntry: vi.fn(),
     onUpdateProject: vi.fn(async () => {}),
   };
-  renderWithTheme(
+  const view = renderWithTheme(
     <RankUpQuestPage
+      server="CN"
       projects={[PROJECT]}
+      projectCatalog={{ schemaVersion: 1, groups: [], ungroupedProjectIds: [PROJECT.id] }}
       activeProjectId={PROJECT.id}
-      battleRunStatus={battleRunStatus}
       {...callbacks}
+      {...overrides}
     />,
   );
-  return callbacks;
+  return { ...callbacks, rerender: (props: Partial<ComponentProps<typeof RankUpQuestPage>>) => view.rerender(
+    <RankUpQuestPage
+      server="CN"
+      projects={[PROJECT]}
+      projectCatalog={{ schemaVersion: 1, groups: [], ungroupedProjectIds: [PROJECT.id] }}
+      activeProjectId={PROJECT.id}
+      {...callbacks}
+      {...overrides}
+      {...props}
+    />,
+  ) };
 }
 
 describe("RankUpQuestPage", () => {
+  it("shows the shared header with team selection and a footer status", async () => {
+    mockCommands();
+    const user = userEvent.setup();
+    const callbacks = renderPage();
+
+    expect(screen.getByRole("heading", { name: "强化任务", level: 1 })).toBeInTheDocument();
+    expect(within(screen.getByRole("banner")).getByRole("button", { name: PROJECT.name })).toBeInTheDocument();
+    expect(within(screen.getByRole("banner")).getByRole("button", { name: "队伍操作" })).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("请截图并选择强化任务");
+    await user.click(screen.getByRole("button", { name: "返回" }));
+    expect(callbacks.onBack).toHaveBeenCalledOnce();
+  });
+
+  it("uses the formation selector's grouped search and selection callbacks", async () => {
+    mockCommands();
+    const user = userEvent.setup();
+    const secondProject = { ...PROJECT, id: "team-2", name: "第二强化队伍" };
+    const callbacks = renderPage({
+      projects: [PROJECT, secondProject],
+      projectCatalog: {
+        schemaVersion: 1,
+        groups: [{ id: "group-1", name: "强化分组", projectIds: [secondProject.id] }],
+        ungroupedProjectIds: [PROJECT.id],
+      },
+    });
+
+    await user.click(screen.getByRole("button", { name: PROJECT.name }));
+    expect(screen.getByRole("button", { name: /强化分组/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "管理所有队伍…" })).toBeInTheDocument();
+    await user.type(screen.getByRole("textbox", { name: "搜索队伍" }), "第二");
+    await user.click(screen.getByRole("button", { name: /第二强化队伍/ }));
+    expect(callbacks.onProjectSelect).toHaveBeenCalledWith(secondProject.id);
+  });
+
+  it("opens the shared party operations menu", async () => {
+    mockCommands();
+    const user = userEvent.setup();
+    const callbacks = renderPage();
+    await user.click(screen.getByRole("button", { name: "队伍操作" }));
+    await user.click(screen.getByRole("menuitem", { name: "队伍设置" }));
+    expect(callbacks.onOpenProjectSettings).toHaveBeenCalledOnce();
+  });
+
+  it.each([null, "missing-team"])("does not run an unselected fallback party for %s", async (activeProjectId) => {
+    mockCommands();
+    const user = userEvent.setup();
+    renderPage({ activeProjectId });
+    expect(screen.getByRole("button", { name: "选择队伍" })).toBeEnabled();
+    await user.click(screen.getByRole("radio", { name: "按顺序完成所有强化任务" }));
+    expect(screen.getByRole("status")).toHaveTextContent("请选择战斗队伍");
+    expect(screen.getByRole("button", { name: "开始强化任务" })).toBeDisabled();
+  });
+
   it("refreshes the screenshot and only allows selecting an actionable row", async () => {
     mockCommands();
     const user = userEvent.setup();
@@ -103,19 +180,23 @@ describe("RankUpQuestPage", () => {
     expect(screen.getByRole("button", { name: "开始强化任务" })).toBeDisabled();
 
     await user.click(screen.getByRole("button", { name: "选择可强化任务" }));
+    expect(screen.getByRole("button", { name: "选择可强化任务", pressed: true })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "开始强化任务" })).toBeEnabled();
+    expect(screen.getByRole("status")).toHaveTextContent("已选择强化任务，可以开始");
   });
 
   it("shows how many limited AP recovery uses are left while a run consumes them", () => {
     mockCommands();
     renderPage({
-      phase: "running",
-      startedAtMs: 0,
-      endedAtMs: null,
-      lastCompletedAtMs: null,
-      completedRuns: 0,
-      maxRuns: null,
-      apRecoveryUsage: { gold: 1, silver: 0, bronze: 0, copper: 0, rainbow: 0 },
+      battleRunStatus: {
+        phase: "running",
+        startedAtMs: 0,
+        endedAtMs: null,
+        lastCompletedAtMs: null,
+        completedRuns: 0,
+        maxRuns: null,
+        apRecoveryUsage: { gold: 1, silver: 0, bronze: 0, copper: 0, rainbow: 0 },
+      },
     });
 
     expect(screen.getByText("剩 1 次")).toBeInTheDocument();
@@ -178,6 +259,8 @@ describe("RankUpQuestPage", () => {
     renderPage();
 
     await user.click(await screen.findByText("按顺序完成所有强化任务"));
+    expect(screen.getByRole("status")).toHaveTextContent("就绪，将按列表顺序执行");
+    expect(screen.queryByRole("button", { name: "截取游戏画面" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "开始强化任务" }));
 
     expect(invoke).toHaveBeenCalledWith(
@@ -188,13 +271,165 @@ describe("RankUpQuestPage", () => {
     );
   });
 
-  it("disables the workflow on the Japanese server", async () => {
-    vi.mocked(invoke).mockImplementation(async (command: string) =>
-      command === "get_server" ? "JP" : null,
-    );
+  it("captures and starts a selected quest on the Japanese server", async () => {
+    mockCommands();
+    const user = userEvent.setup();
+    renderPage({ server: "JP" });
+
+    await user.click(screen.getByRole("button", { name: "截取游戏画面" }));
+    await user.click(await screen.findByRole("button", { name: "选择可强化任务" }));
+    await user.click(screen.getByRole("button", { name: "开始强化任务" }));
+    expect(invoke).toHaveBeenCalledWith("start_rank_up_quest_automation", expect.objectContaining({
+      workflow: { mode: "single", captureId: "capture-1", candidateId: "capture-1:0" },
+    }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("starts all quests on the Japanese server without a capture", async () => {
+    mockCommands();
+    const user = userEvent.setup();
+    renderPage({ server: "JP" });
+    await user.click(screen.getByRole("radio", { name: "按顺序完成所有强化任务" }));
+    await user.click(screen.getByRole("button", { name: "开始强化任务" }));
+    expect(invoke).toHaveBeenCalledWith("start_rank_up_quest_automation", expect.objectContaining({
+      workflow: { mode: "all", captureId: null, candidateId: null },
+    }));
+  });
+
+  it("clears the selected screenshot after switching servers", async () => {
+    mockCommands();
+    const user = userEvent.setup();
+    const page = renderPage();
+    await user.click(screen.getByRole("button", { name: "截取游戏画面" }));
+    await user.click(await screen.findByRole("button", { name: "选择可强化任务" }));
+    expect(screen.getByRole("button", { name: "开始强化任务" })).toBeEnabled();
+    page.rerender({ server: "JP" });
+    expect(screen.queryByRole("img", { name: "强化任务截图" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "开始强化任务" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "截取游戏画面" })).toBeEnabled();
+  });
+
+  it("ignores an old server's capture that completes after switching servers", async () => {
+    let finishCapture!: (value: unknown) => void;
+    vi.mocked(invoke).mockImplementation((command: string) => command === "capture_rank_up_quest_page"
+      ? new Promise((resolve) => { finishCapture = resolve; })
+      : Promise.resolve(null));
+    const user = userEvent.setup();
+    const page = renderPage();
+    await user.click(screen.getByRole("button", { name: "截取游戏画面" }));
+    page.rerender({ server: "JP" });
+    await act(async () => { finishCapture({ captureId: "old", imagePath: "/tmp/old.png", rows: [] }); });
+    expect(screen.queryByRole("img", { name: "强化任务截图" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "截取游戏画面" })).toBeEnabled();
+  });
+
+  it("keeps actions disabled until the backend server is known", () => {
+    renderPage({ server: null });
+    expect(screen.getByRole("status")).toHaveTextContent("正在读取服务器…");
+    expect(screen.getByRole("button", { name: "截取游戏画面" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "开始强化任务" })).toBeDisabled();
+  });
+
+  it("shows capture errors in the footer and allows retrying", async () => {
+    vi.mocked(invoke).mockImplementation(async (command: string) => {
+      if (command === "get_server") return "CN";
+      if (command === "capture_rank_up_quest_page") throw new Error("设备未连接");
+      return null;
+    });
+    const user = userEvent.setup();
     renderPage();
 
-    expect(await screen.findByText("强化任务自动化首版仅支持国服。")).toBeVisible();
+    await user.click(await screen.findByRole("button", { name: "截取游戏画面" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("设备未连接");
+    expect(screen.getByRole("button", { name: "截取游戏画面" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "开始强化任务" })).toBeDisabled();
+  });
+
+  it("shows running status and restores controls after stopping", async () => {
+    mockCommands();
+    type Payload = { status: "running" | "idle"; currentScreen: string; message: string };
+    let eventHandler: ((event: Event<Payload>) => void) | undefined;
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      if (event === "automation-status") eventHandler = handler as typeof eventHandler;
+      return () => {};
+    });
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByText("按顺序完成所有强化任务"));
+    await user.click(screen.getByRole("button", { name: "开始强化任务" }));
+    expect(screen.getByRole("status")).toHaveTextContent("当前页面：正在启动");
+    expect(screen.getByRole("button", { name: PROJECT.name })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "队伍操作" })).toBeDisabled();
+
+    act(() => eventHandler?.({
+      event: "automation-status", id: 1,
+      payload: { status: "running", currentScreen: "RankUpQuest", message: "执行强化任务" },
+    }));
+    expect(screen.getByRole("status")).toHaveTextContent("当前页面：RankUpQuest");
+    await user.click(screen.getByRole("button", { name: "停止" }));
+    expect(invoke).toHaveBeenCalledWith("stop_automation");
+    act(() => eventHandler?.({
+      event: "automation-status", id: 2,
+      payload: { status: "idle", currentScreen: "RankUpQuest", message: "已停止" },
+    }));
+    expect(screen.getByRole("button", { name: "开始强化任务" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "返回" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: PROJECT.name })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "队伍操作" })).toBeEnabled();
+  });
+});
+
+describe("Interlude automation", () => {
+  it("offers only the specified and ordered modes, and starts ordered mode without a screenshot", async () => {
+    mockCommands();
+    const user = userEvent.setup();
+    renderPage({ interlude: true });
+
+    expect(screen.getAllByRole("radio")).toHaveLength(2);
+    await user.click(screen.getByRole("radio", { name: "按顺序完成所有幕间物语" }));
+    expect(screen.queryByRole("button", { name: "截取游戏画面" })).not.toBeInTheDocument();
+    expect(screen.getByText("从幕间物语总列表启动批量执行")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("接手当前战斗时会在结算后停止");
+    await user.click(screen.getByRole("button", { name: "开始幕间物语" }));
+    expect(invoke).toHaveBeenCalledWith("start_interlude_automation", expect.objectContaining({
+      workflow: { mode: "all", captureId: null, candidateId: null },
+    }));
+  });
+
+  it("disables restricted quests and starts the selected map shortcut", async () => {
+    vi.mocked(invoke).mockImplementation(async (command: string) => {
+      if (command !== "capture_interlude_page") return null;
+      return {
+        captureId: "interlude-capture",
+        imagePath: "/tmp/interlude.png",
+        rows: [
+          {
+            candidateId: "shortcut",
+            region: { x: 0.5, y: 0.2, w: 0.4, h: 0.18 },
+            kind: "quickLink",
+            actionable: true,
+            restricted: false,
+          },
+          {
+            candidateId: "restricted",
+            region: { x: 0.5, y: 0.4, w: 0.4, h: 0.18 },
+            kind: "quest",
+            actionable: false,
+            restricted: true,
+          },
+        ],
+      };
+    });
+    const user = userEvent.setup();
+    renderPage({ server: "JP", interlude: true });
+
+    await user.click(screen.getByRole("button", { name: "截取游戏画面" }));
+    expect(await screen.findByRole("button", { name: "有编成条件的幕间物语" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "选择幕间物语" }));
+    await user.click(screen.getByRole("button", { name: "开始幕间物语" }));
+    expect(invoke).toHaveBeenCalledWith("start_interlude_automation", expect.objectContaining({
+      workflow: { mode: "single", captureId: "interlude-capture", candidateId: "shortcut" },
+    }));
   });
 });

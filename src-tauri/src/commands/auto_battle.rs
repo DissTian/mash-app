@@ -6,7 +6,7 @@
 
 use super::projects::ProjectStoreLock;
 use super::*;
-use crate::paths::app_data_dir;
+use crate::paths::profile_data_dir;
 use crate::storage::{read_json_or_default, write_json_atomic};
 
 pub(crate) const AUTO_BATTLE_PROFILES_FILE: &str = "auto_battle_profiles.json";
@@ -40,8 +40,8 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn auto_battle_profiles_file_path(app: &tauri::AppHandle) -> PathBuf {
-    app_data_dir(app).join(AUTO_BATTLE_PROFILES_FILE)
+pub(crate) fn auto_battle_profiles_file_path(app: &crate::ProfileApp) -> PathBuf {
+    profile_data_dir(app).join(AUTO_BATTLE_PROFILES_FILE)
 }
 
 pub(crate) fn read_auto_battle_profiles_from_path(
@@ -209,7 +209,7 @@ pub(crate) fn resolve_auto_battle_strategy_from_file(
 }
 
 pub(crate) fn resolve_auto_battle_strategy(
-    app: &tauri::AppHandle,
+    app: &crate::ProfileApp,
     enabled: bool,
     profile_id: Option<&str>,
 ) -> Result<Option<AutoBattleStrategy>, String> {
@@ -225,8 +225,8 @@ pub(crate) fn resolve_auto_battle_strategy(
 
 #[tauri::command]
 pub(crate) fn list_auto_battle_profiles(
-    app: tauri::AppHandle,
-    lock: tauri::State<'_, ProjectStoreLock>,
+    app: crate::ProfileApp,
+    lock: crate::ProfileState<ProjectStoreLock>,
 ) -> Result<Vec<AutoBattleProfile>, String> {
     let _guard = lock.inner().lock()?;
     let file = read_auto_battle_profiles_from_path(&auto_battle_profiles_file_path(&app))?;
@@ -235,9 +235,9 @@ pub(crate) fn list_auto_battle_profiles(
 
 #[tauri::command]
 pub(crate) fn create_auto_battle_profile(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     name: String,
-    lock: tauri::State<'_, ProjectStoreLock>,
+    lock: crate::ProfileState<ProjectStoreLock>,
 ) -> Result<AutoBattleProfile, String> {
     let _guard = lock.inner().lock()?;
     let path = auto_battle_profiles_file_path(&app);
@@ -249,10 +249,10 @@ pub(crate) fn create_auto_battle_profile(
 
 #[tauri::command]
 pub(crate) fn duplicate_auto_battle_profile(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     source_id: String,
     name: String,
-    lock: tauri::State<'_, ProjectStoreLock>,
+    lock: crate::ProfileState<ProjectStoreLock>,
 ) -> Result<AutoBattleProfile, String> {
     let _guard = lock.inner().lock()?;
     let path = auto_battle_profiles_file_path(&app);
@@ -264,9 +264,9 @@ pub(crate) fn duplicate_auto_battle_profile(
 
 #[tauri::command]
 pub(crate) fn save_auto_battle_profile(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     profile: AutoBattleProfile,
-    lock: tauri::State<'_, ProjectStoreLock>,
+    lock: crate::ProfileState<ProjectStoreLock>,
 ) -> Result<AutoBattleProfile, String> {
     let _guard = lock.inner().lock()?;
     let path = auto_battle_profiles_file_path(&app);
@@ -278,9 +278,9 @@ pub(crate) fn save_auto_battle_profile(
 
 #[tauri::command]
 pub(crate) fn delete_auto_battle_profile(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     id: String,
-    lock: tauri::State<'_, ProjectStoreLock>,
+    lock: crate::ProfileState<ProjectStoreLock>,
 ) -> Result<(), String> {
     let _guard = lock.inner().lock()?;
     let path = auto_battle_profiles_file_path(&app);
@@ -291,9 +291,9 @@ pub(crate) fn delete_auto_battle_profile(
 
 #[tauri::command]
 pub(crate) fn reset_auto_battle_profile(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     id: String,
-    lock: tauri::State<'_, ProjectStoreLock>,
+    lock: crate::ProfileState<ProjectStoreLock>,
 ) -> Result<AutoBattleProfile, String> {
     let _guard = lock.inner().lock()?;
     let path = auto_battle_profiles_file_path(&app);

@@ -26,6 +26,7 @@ function writeReleasePlan(planFile) {
   const plan = createPlan({
     ref: process.env.SOURCE_REF,
     appVersion: process.env.APP_VERSION,
+    betaBuildNumber: process.env.RELEASE_CHANNEL === "beta" ? process.env.GITHUB_RUN_NUMBER ?? "" : undefined,
     branch: process.env.DEFAULT_BRANCH,
     toolingSha: process.env.GITHUB_SHA,
     baseUrl: process.env.RELEASE_BASE_URL,
@@ -93,6 +94,12 @@ export async function runReleaseCommand(commandLineArgs) {
     case "promote":
       await promoteRelease(readCandidate(args[0]), args[0]);
       break;
+    case "prune-r2-beta":
+    case "prune-github-beta": {
+      const { runCleanup } = await import("./post-publish/cleanup.mjs");
+      runCleanup(command, args[0]);
+      break;
+    }
     case "sync":
       syncMetadata(readJson(args[0]));
       break;

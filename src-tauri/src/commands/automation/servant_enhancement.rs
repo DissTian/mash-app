@@ -23,7 +23,7 @@ fn apply_lifecycle_event(
 }
 
 fn emit_status(
-    app: &tauri::AppHandle,
+    app: &crate::ProfileApp,
     state: &Arc<Mutex<ServantEnhancementRunnerState>>,
     entries: &Arc<Mutex<Vec<ServantEnhancementEntryState>>>,
     current_entry_id: &Arc<Mutex<Option<String>>>,
@@ -51,7 +51,7 @@ fn emit_status(
 }
 
 fn fail_start(
-    app: &tauri::AppHandle,
+    app: &crate::ProfileApp,
     state: &Arc<Mutex<ServantEnhancementRunnerState>>,
     entries: &Arc<Mutex<Vec<ServantEnhancementEntryState>>>,
     current_entry_id: &Arc<Mutex<Option<String>>>,
@@ -75,7 +75,7 @@ fn fail_start(
 }
 
 fn stop_start(
-    app: &tauri::AppHandle,
+    app: &crate::ProfileApp,
     state: &Arc<Mutex<ServantEnhancementRunnerState>>,
     entries: &Arc<Mutex<Vec<ServantEnhancementEntryState>>>,
     current_entry_id: &Arc<Mutex<Option<String>>>,
@@ -101,7 +101,7 @@ pub(crate) fn get_servant_enhancement_queue(
 
 #[tauri::command]
 pub(crate) fn save_servant_enhancement_queue(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     entries: Vec<ServantEnhancementEntryInput>,
     store: tauri::State<'_, Mutex<ServantEnhancementQueueStore>>,
     handle_state: tauri::State<'_, Mutex<ServantEnhancementRunnerHandle>>,
@@ -157,11 +157,11 @@ pub(crate) fn save_servant_enhancement_queue(
 
 #[tauri::command]
 pub(crate) fn start_servant_enhancement_automation(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     handle_state: tauri::State<'_, Mutex<ServantEnhancementRunnerHandle>>,
     store: tauri::State<'_, Mutex<ServantEnhancementQueueStore>>,
-    coordinator: tauri::State<'_, DeviceOperationCoordinator>,
-    debug_state: tauri::State<'_, debug::DebugSidecar>,
+    coordinator: crate::ProfileState<DeviceOperationCoordinator>,
+    debug_state: crate::ProfileState<debug::DebugSidecar>,
 ) -> Result<(), String> {
     let server = *app.state::<Mutex<Server>>().lock().unwrap();
     if server != Server::Cn {
@@ -237,6 +237,7 @@ pub(crate) fn start_servant_enhancement_automation(
             &app,
             server,
             selected_adb_serial,
+            &_automation_lease,
             &debug::DebugSidecar(debug_sidecar.clone()),
             &cancel,
             StartupFeedback {

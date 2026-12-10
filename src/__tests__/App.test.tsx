@@ -3,7 +3,7 @@ import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { check, type Update } from "@tauri-apps/plugin-updater";
+import type { DownloadEvent, Update } from "@tauri-apps/plugin-updater";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
 import { renderWithTheme } from "../test/renderWithTheme";
@@ -11,6 +11,17 @@ import { createInitialProjectSlots } from "../features/team/projectSlots";
 import type { Project } from "../types/project";
 import type { SelfCheckStatus } from "../types/selfCheck";
 import type { PacketCaptureWorkspace } from "../types/packetCapture";
+import type { LotteryDrawStatus } from "../types/lotteryDraw";
+import { checkApplicationUpdate } from "../features/settings/applicationUpdate";
+
+vi.mock("../features/settings/applicationUpdate", () => ({
+  checkApplicationUpdate: vi.fn(async () => null),
+}));
+
+async function revealSettings(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(screen.getByRole("button", { name: "管理账号配置" }));
+  return within(screen.getByRole("dialog", { name: "账号配置" })).getByRole("button", { name: "设置" });
+}
 
 function mockInvoke(handler: Parameters<typeof commandEditorDevBridge>[0]) {
   const adapted=commandEditorDevBridge((command,args)=>invoke(command,args));
@@ -51,12 +62,16 @@ function installAppMock(
     catalogError?: string;
     battleStartPanel?: "operationLog" | "runStatus" | "none";
     projectList?: Project[];
+    serverChangeError?: string;
+    beginApplicationUpdate?: () => Promise<void>;
+    shouldCheckUpdatesToday?: boolean;
   } = {},
 ) {
-  mockInvoke(async (cmd: string) => {
+  let currentServer = "JP";
+  mockInvoke(async (cmd: string, args: Record<string, unknown>) => {
     switch (cmd) {
       case "get_packet_capture_workspace":
-        return { capture: { phase: "idle", serial: null, message: "" }, history: { records: [], defaultRecordId: null } };
+        return { capture: { phase: "idle", serial: null, message: "", warnings: [], retryAfterMs: 1000 }, history: { revision: 0, records: [], defaultRecordId: null } };
       case "setup_packet_capture":
         return { serial: "device", packageName: "com.bilibili.fatego", reqableVersion: "3.3.5", message: "环境配置完成" };
       case "get_runtime_status":
@@ -79,6 +94,8 @@ function installAppMock(
         return [];
       case "list_projects":
         return options.projectList ?? projects;
+      case "list_auto_battle_profiles":
+        return [];
       case "get_grand_class_definitions":
         return [];
       case "get_active_project_id":
@@ -97,13 +114,30 @@ function installAppMock(
           effectiveSize: { width: 720, height: 1280 },
         };
       case "get_server":
-        return "JP";
+        return currentServer;
+      case "set_server":
+        if (options.serverChangeError) throw new Error(options.serverChangeError);
+        if (args?.value === "JP" || args?.value === "CN" || args?.value === "TW") {
+          currentServer = args.value;
+        }
+        return null;
       case "should_check_updates_today":
-        return false;
+        return options.shouldCheckUpdatesToday ?? false;
+      case "begin_application_update":
+        return options.beginApplicationUpdate?.() ?? null;
       default:
         return null;
     }
   });
+}
+
+function captureManualUpdateCheck() {
+  let onCheck: Parameters<typeof listen>[1] | undefined;
+  vi.mocked(listen).mockImplementation(async (event, handler) => {
+    if (event === "updater-check-requested") onCheck = handler;
+    return () => {};
+  });
+  return () => onCheck?.({ event: "updater-check-requested", id: 0, payload: null });
 }
 
 describe("App active project restore", () => {
@@ -111,7 +145,7 @@ describe("App active project restore", () => {
     vi.mocked(invoke).mockReset();
     vi.mocked(listen).mockReset();
     vi.mocked(listen).mockResolvedValue(() => {});
-    vi.mocked(check).mockResolvedValue(null);
+    vi.mocked(checkApplicationUpdate).mockResolvedValue(null);
   });
 
   it("waits for resource installation before requesting catalogs", async () => {
@@ -148,7 +182,81 @@ describe("App active project restore", () => {
     expect(await screen.findByText("资源管理")).toBeInTheDocument();
   });
 
-  it("blocks settings, debug, resource-menu and back navigation until capture stops", async () => {
+  it("opens the existing packet capture page from the home tools menu", async () => {
+    installAppMock("project-1");
+    const user = userEvent.setup();
+    renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await screen.findByText("第一套");
+    await user.click(screen.getByRole("button", { name: "主页" }));
+    await user.click(screen.getByRole("button", { name: "工具" }));
+    await user.click(screen.getByRole("button", { name: "数据抓取" }));
+    expect(await screen.findByRole("main", { name: "抓包" })).toBeVisible();
+    expect(invoke).not.toHaveBeenCalledWith("start_packet_capture");
+  });
+
+  it("starts and stops lottery draw from tools and restores its Rust status on return", async () => {
+    let status: LotteryDrawStatus = { status: "idle" };
+    let emitStatus: (() => void) | undefined;
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      if (event === "lottery-draw-status") {
+        emitStatus = () => handler({ event, id: 0, payload: status } as Parameters<typeof handler>[0]);
+        return () => { emitStatus = undefined; };
+      }
+      return () => {};
+    });
+    installAppMock("project-1");
+    const appInvoke = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "get_lottery_draw_status") return status;
+      if (command === "start_lottery_draw" || command === "stop_lottery_draw") {
+        status = { status: command === "start_lottery_draw" ? "starting" : "stopping" };
+        emitStatus?.();
+        return;
+      }
+      return appInvoke(command, args);
+    });
+    const user = userEvent.setup();
+    renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await screen.findByText("第一套");
+    await user.click(screen.getByRole("button", { name: "主页" }));
+    const openLottery = async () => {
+      await user.click(screen.getByRole("button", { name: "工具" }));
+      await user.click(screen.getByRole("button", { name: "奖池抽取" }));
+    };
+    await openLottery();
+    expect(screen.getByText(/打开游戏的无限池页面/)).toBeVisible();
+    expect(invoke).not.toHaveBeenCalledWith("start_lottery_draw");
+    await user.click(screen.getByRole("button", { name: "开始抽取" }));
+    expect(screen.getByRole("status")).toHaveTextContent("正在连接设备");
+    expect(screen.getByRole("button", { name: "停止" })).toBeEnabled();
+
+    await act(async () => {
+      status = { status: "running" };
+      emitStatus?.();
+    });
+    expect(screen.getByRole("status")).toHaveTextContent("正在抽取");
+    await user.click(screen.getByRole("button", { name: "返回" }));
+    await openLottery();
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("正在抽取"));
+    await user.click(screen.getByRole("button", { name: "停止" }));
+    expect(invoke).toHaveBeenCalledWith("stop_lottery_draw");
+    expect(screen.getByRole("button", { name: "正在停止…" })).toBeDisabled();
+
+    await act(async () => {
+      status = { status: "stopped" };
+      emitStatus?.();
+    });
+    expect(screen.getByRole("status")).toHaveTextContent("已停止");
+    await user.click(screen.getByRole("button", { name: "开始抽取" }));
+    await act(async () => {
+      status = { status: "error", message: "设备已断开，请重新连接后开始" };
+      emitStatus?.();
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("设备已断开，请重新连接后开始");
+    expect(screen.getByRole("button", { name: "开始抽取" })).toBeEnabled();
+  });
+
+  it.each(["抓包已停止", "无法确认 Reqable 抓包已停止，请在设备上手动关闭抓包"])("restores navigation after the capture stop attempt ends with %s", async message => {
     const menu = new Map<string, () => void>();
     vi.mocked(listen).mockImplementation(async (event, handler) => {
       menu.set(event, () => handler({ event, id: 0, payload: null } as Parameters<typeof handler>[0]));
@@ -156,14 +264,16 @@ describe("App active project restore", () => {
     });
     installAppMock("project-1");
     let workspace: PacketCaptureWorkspace = {
-      capture: { phase: "waiting", serial: "device", message: "等待游戏响应" },
-      history: { records: [], defaultRecordId: null },
+      capture: { phase: "waiting", serial: "device", message: "等待游戏响应", warnings: [], retryAfterMs: 1000 },
+      history: { revision: 0, records: [], defaultRecordId: null },
     };
     const appInvoke = vi.mocked(invoke).getMockImplementation()!;
     vi.mocked(invoke).mockImplementation(async (command, args) => {
       if (command === "get_packet_capture_workspace") return workspace;
       if (command === "stop_packet_capture") {
-        workspace = { ...workspace, capture: { phase: "idle", serial: null, message: "抓包已停止" } };
+        const stopped = message === "抓包已停止";
+        workspace = { ...workspace, capture: { ...workspace.capture, phase: stopped ? "idle" : "error", serial: stopped ? null : "device", message } };
+        if (!stopped) throw message;
         return;
       }
       return appInvoke(command, args);
@@ -173,16 +283,22 @@ describe("App active project restore", () => {
     await screen.findByText("第一套");
     await act(async () => menu.get("packet-capture-requested")?.());
     expect(await screen.findByText("等待游戏响应")).toBeInTheDocument();
-    for (const name of ["返回", "设置", "CV 调试"]) {
+    for (const name of ["返回", "CV 调试"]) {
       expect(screen.getByRole("button", { name })).toBeDisabled();
       await user.click(screen.getByRole("button", { name }));
     }
+    expect(await revealSettings(user)).toBeDisabled();
+    await user.keyboard("{Escape}");
     await act(async () => menu.get("resource-manager-requested")?.());
     expect(screen.getByRole("main", { name: "抓包" })).toBeVisible();
     expect(screen.queryByText("资源管理")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "停止" }));
-    expect(await screen.findByText("抓包已停止")).toBeInTheDocument();
-    for (const name of ["返回", "设置", "CV 调试"]) expect(screen.getByRole("button", { name })).toBeEnabled();
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    await waitFor(() => {
+      for (const name of ["返回", "CV 调试"]) expect(screen.getByRole("button", { name })).toBeEnabled();
+    });
+    expect(await revealSettings(user)).toBeEnabled();
+    await user.keyboard("{Escape}");
     await act(async () => menu.get("resource-manager-requested")?.());
     expect(await screen.findByRole("button", { name: "资源管理" })).toBeVisible();
     await user.click(screen.getByRole("button", { name: "关闭设置" }));
@@ -191,15 +307,17 @@ describe("App active project restore", () => {
     expect(screen.queryByRole("main", { name: "抓包" })).not.toBeInTheDocument();
   });
 
-  it("reloads both backend catalogs after resource installation and removes the listener", async () => {
+  it("reloads catalogs when a shared runtime update follows an asset update", async () => {
     installAppMock("project-1");
     let updated: Parameters<typeof listen>[1] | undefined;
+    let runtimeUpdated: Parameters<typeof listen>[1] | undefined;
     const unlisten = vi.fn();
     vi.mocked(listen).mockImplementation(async (event, handler) => {
       if (event === "catalogs-updated") {
         updated = handler;
         return unlisten;
       }
+      if (event === "runtime-updated") runtimeUpdated = handler;
       return () => {};
     });
     const { unmount } = renderWithTheme(
@@ -211,6 +329,7 @@ describe("App active project restore", () => {
     expect(calls()).toHaveLength(2);
     await act(async () => {
       updated?.({ event: "catalogs-updated", id: 1, payload: null });
+      runtimeUpdated?.({ event: "runtime-updated", id: 2, payload: null });
     });
     expect(calls()).toHaveLength(4);
     expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "get_mystic_codes")).toHaveLength(2);
@@ -307,20 +426,22 @@ describe("App active project restore", () => {
       openResources?.({ event: "resource-manager-requested", id: 1, payload: null });
     });
     const settings = await screen.findByRole("main", { name: "设置" });
-    const assetSection = within(settings).getByText("素材包").closest(".setup-requirement") as HTMLElement;
-    const localImport = () => within(assetSection).getByRole("button", { name: "从本地导入" });
-    const expectNavigationLocked = () => {
-      for (const name of ["设置", "CV 调试", "关闭设置", "基础设置"]) {
+    const assets = within(within(settings).getByRole("region", { name: "素材包" }));
+    const localImport = () => assets.getByRole("button", { name: "从本地导入" });
+    const expectNavigationLocked = async () => {
+      expect(await revealSettings(user)).toBeDisabled();
+      await user.keyboard("{Escape}");
+      for (const name of ["CV 调试", "关闭设置", "基础设置"]) {
         expect(screen.getByRole("button", { name })).toBeDisabled();
       }
       expect(screen.getByRole("button", { name: "操作日志" })).toBeEnabled();
       expect(screen.getByRole("button", { name: "运行状态" })).toBeEnabled();
     };
     await user.click(localImport());
-    expect(await screen.findByRole("button", { name: "导入中…" })).toBeInTheDocument();
+    expect(await assets.findByText("正在导入素材包…")).toBeInTheDocument();
     expect(screen.getByRole("main", { name: "设置" })).toBe(settings);
     expect(settings.closest(".app-container .main-content")).not.toBeNull();
-    expectNavigationLocked();
+    await expectNavigationLocked();
     await act(async () => {
       openResources?.({ event: "resource-manager-requested", id: 3, payload: null });
     });
@@ -331,17 +452,19 @@ describe("App active project restore", () => {
     expect(screen.getByRole("button", { name: "操作日志" })).toHaveAttribute("aria-pressed", "true");
     await act(async () => { finishImport(); });
     expect(await screen.findByText("导入完成：素材包 v18")).toBeInTheDocument();
-    expect(await screen.findByText("需要更新素材包 v18 → v19")).toBeInTheDocument();
+    expect(await assets.findByText(/v18 → v19/)).toBeInTheDocument();
     expect(localImport()).toBeEnabled();
-    expectNavigationLocked();
+    await expectNavigationLocked();
 
     nextVersion = 19;
     await user.click(localImport());
-    expect(await screen.findByRole("button", { name: "导入中…" })).toBeInTheDocument();
+    expect(await assets.findByText("正在导入素材包…")).toBeInTheDocument();
     expect(screen.getByRole("main", { name: "设置" })).toBe(settings);
     await act(async () => { finishImport(); });
     expect(await screen.findByText("导入完成：素材包 v19")).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole("button", { name: "设置" })).toBeEnabled());
+    const settingsItem = await revealSettings(user);
+    await waitFor(() => expect(settingsItem).toBeEnabled());
+    await user.keyboard("{Escape}");
     expect(screen.getByRole("button", { name: "CV 调试" })).toBeEnabled();
     await user.click(screen.getByRole("button", { name: "关闭设置" }));
     expect(await screen.findByRole("button", { name: "指令设置" })).toBeInTheDocument();
@@ -376,15 +499,20 @@ describe("App active project restore", () => {
       options.resourcesInstalled = false;
       options.assetVersion = 18;
       await act(async () => menu.get("resource-manager-requested")?.());
+      const assets = within(await screen.findByRole("region", { name: "素材包" }));
+      await assets.findByText(/v18 → v19/);
+    } else {
+      await screen.findByText("需要更新素材包 v18 → v19");
     }
-    await screen.findByText("需要更新素材包 v18 → v19");
-    expect(screen.getByRole("button", { name: "设置" })).toBeDisabled();
+    expect(await revealSettings(user)).toBeDisabled();
+    await user.keyboard("{Escape}");
     expect(screen.getByRole("button", { name: "操作日志" })).toBeVisible();
     await user.click(screen.getByRole("button", { name: "在线更新" }));
     await act(async () => menu.get("packet-capture-requested")?.());
     expect(await screen.findByRole("main", { name: "抓包" })).toBeVisible();
     await waitFor(() => expect(screen.getByRole("button", { name: "返回" })).toBeEnabled());
-    expect(screen.getByRole("button", { name: "设置" })).toBeEnabled();
+    expect(await revealSettings(user)).toBeEnabled();
+    await user.keyboard("{Escape}");
     expect(invoke).not.toHaveBeenCalledWith("cancel_resource_downloads");
     await act(async () => finishDownload());
     expect(await screen.findByRole("main", { name: "抓包" })).toBeVisible();
@@ -508,6 +636,11 @@ describe("App active project restore", () => {
   });
 
   it("preserves running controls and stop-after-round when returning from settings", async () => {
+    const handlers = new Set<Parameters<typeof listen>[1]>();
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      if (event === "automation-status") handlers.add(handler);
+      return () => { handlers.delete(handler); };
+    });
     installAppMock("project-1", { battleStartPanel: "none" });
     const user = userEvent.setup();
     renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
@@ -517,7 +650,7 @@ describe("App active project restore", () => {
     await user.click(screen.getByRole("button", { name: "开始任务" }));
     const stopButton = screen.getByRole("button", { name: "停止任务" });
     await user.click(screen.getByRole("button", { name: "运行完当前轮次后停止" }));
-    await user.click(screen.getByRole("button", { name: "设置" }));
+    await user.click(await revealSettings(user));
     expect(await screen.findByRole("main", { name: "设置" })).toBeVisible();
     expect(stopButton).not.toBeVisible();
     expect(screen.queryByRole("button", { name: "开始任务" })).not.toBeInTheDocument();
@@ -529,6 +662,13 @@ describe("App active project restore", () => {
     await user.click(stopButton);
     expect(invoke).toHaveBeenCalledWith("stop_automation");
     expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "start_automation")).toHaveLength(1);
+    expect(stopButton).toBeEnabled();
+    await act(async () => {
+      for (const handler of handlers) handler({
+        event: "automation-status", id: 0,
+        payload: { status: "idle", state: "Idle", currentScreen: "Unknown", message: "任务结束" },
+      });
+    });
     expect(screen.getByRole("button", { name: "开始任务" })).toBeEnabled();
   });
 
@@ -546,7 +686,7 @@ describe("App active project restore", () => {
     await user.click(await screen.findByRole("button", { name: "运行设置" }));
     await user.click(screen.getByRole("button", { name: "开始任务" }));
     await user.click(screen.getByRole("button", { name: "运行完当前轮次后停止" }));
-    await user.click(screen.getByRole("button", { name: "设置" }));
+    await user.click(await revealSettings(user));
     await screen.findByRole("main", { name: "设置" });
     await act(async () => {
       for (const handler of handlers) handler({
@@ -568,12 +708,13 @@ describe("App active project restore", () => {
     renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
     await screen.findByText("第一套");
     await user.click(screen.getByRole("button", { name: "主页" }));
-    await user.click(screen.getByRole("button", { name: "召唤" }));
-    await user.click(screen.getByRole("button", { name: "开始友情点抽取" }));
-    await user.click(screen.getByRole("button", { name: "设置" }));
+    await user.click(screen.getByRole("button", { name: "工具" }));
+    await user.click(screen.getByRole("button", { name: "友情点召唤" }));
+    await user.click(screen.getByRole("button", { name: "开始" }));
+    await user.click(await revealSettings(user));
     await screen.findByRole("main", { name: "设置" });
     await user.click(screen.getByRole("button", { name: "关闭设置" }));
-    expect(screen.getByRole("button", { name: "开始友情点抽取" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "开始" })).not.toBeInTheDocument();
     const stop = screen.getByRole("button", { name: "停止" });
     expect(stop).toBeEnabled();
     await user.click(stop);
@@ -599,6 +740,76 @@ describe("App active project restore", () => {
     expect(
       screen.queryByRole("button", { name: "关闭操作日志" })
     ).not.toBeInTheDocument();
+  });
+
+  it.each([[12, "0 次 / 12 次"], [null, "0 次"]] as const)("shows the MCP battle run count for %s", async (maxRuns, text) => {
+    let onMcpBattleStart: Parameters<typeof listen>[1] | undefined;
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      if (event === "mcp-battle-started") onMcpBattleStart = handler;
+      return () => {};
+    });
+    installAppMock("project-1", { battleStartPanel: "runStatus" });
+    renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await screen.findByText("第一套");
+
+    expect(onMcpBattleStart).toBeDefined();
+    await act(async () => onMcpBattleStart?.({ event: "mcp-battle-started", id: 0, payload: maxRuns }));
+
+    expect(screen.getByRole("button", { name: "关闭运行状态" })).toBeVisible();
+    expect(screen.getByText(text)).toBeVisible();
+  });
+
+  it("stops an MCP battle from the shared status panel", async () => {
+    let onMcpBattleStart: Parameters<typeof listen>[1] | undefined;
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      if (event === "mcp-battle-started") onMcpBattleStart = handler;
+      return () => {};
+    });
+    installAppMock("project-1", { battleStartPanel: "runStatus" });
+    const user = userEvent.setup();
+    renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await screen.findByText("第一套");
+
+    await act(async () => onMcpBattleStart?.({ event: "mcp-battle-started", id: 0, payload: null }));
+    await user.click(screen.getByRole("button", { name: "停止战斗" }));
+
+    expect(invoke).toHaveBeenCalledWith("stop_automation");
+    expect(invoke).not.toHaveBeenCalledWith("start_automation", expect.anything());
+  });
+
+  it("keeps the project selected while an external project refresh is pending", async () => {
+    let onExternalProjectsUpdated: Parameters<typeof listen>[1] | undefined;
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      if (event === "external-projects-updated") onExternalProjectsUpdated = handler;
+      return () => {};
+    });
+    installAppMock("project-1");
+    const user = userEvent.setup();
+    renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await screen.findByText("第一套");
+
+    const mock = vi.mocked(invoke).getMockImplementation()!;
+    let finishRefresh: (list: Project[]) => void = () => {};
+    const refreshedProjects = new Promise<Project[]>((resolve) => { finishRefresh = resolve; });
+    vi.mocked(invoke).mockImplementation(((command, args) =>
+      command === "list_projects" ? refreshedProjects : mock(command, args)
+    ) as typeof invoke);
+    await act(async () => onExternalProjectsUpdated?.({
+      event: "external-projects-updated", id: 0, payload: null,
+    }));
+    await user.click(screen.getByRole("button", { name: "第一套" }));
+    await user.type(screen.getByRole("textbox", { name: "搜索队伍" }), "第二");
+    await user.click(screen.getByRole("button", { name: /第二套/ }));
+
+    await act(async () => finishRefresh([
+      ...projects,
+      { id: "project-3", name: "MCP 编队", slots: createInitialProjectSlots() },
+    ]));
+
+    expect(screen.getByRole("button", { name: "第二套" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "第二套" }));
+    await user.clear(screen.getByRole("textbox", { name: "搜索队伍" }));
+    expect(screen.getByRole("button", { name: /MCP 编队/ })).toBeVisible();
   });
 
   it("keeps both bottom panels collapsed when battle automation starts with no popup", async () => {
@@ -638,7 +849,7 @@ describe("App active project restore", () => {
     await user.click(screen.getByRole("button", { name: "主页" }));
     await user.click(screen.getByRole("button", { name: "强化" }));
     await user.click(
-      screen.getByRole("button", { name: "制作丸子（节省 QP 策略）" })
+      screen.getByRole("button", { name: "开始制作丸子" })
     );
 
     expect(
@@ -721,16 +932,108 @@ describe("App active project restore", () => {
 
     expect(await screen.findByText("第一套")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "主页" }));
-    await user.click(screen.getByRole("button", { name: "召唤" }));
+    await user.click(screen.getByRole("button", { name: "工具" }));
+    await user.click(screen.getByRole("button", { name: "友情点召唤" }));
 
     expect(
-      screen.getByRole("button", { name: "开始友情点抽取" })
+      screen.getByRole("button", { name: "开始" })
     ).toBeInTheDocument();
     expect(
-      screen.getByText(/程序只执行“100次召唤”流程，并在无法继续时停止。/)
+      screen.getByText("100 次召唤")
     ).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "返回" }));
     expect(screen.getByRole("navigation", { name: "主页菜单" })).toBeInTheDocument();
+  });
+
+  it("keeps rank-up quests available on both servers without leaving the page", async () => {
+    installAppMock("project-1");
+    const user = userEvent.setup();
+    renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await screen.findByText("第一套");
+    await user.click(screen.getByRole("button", { name: "主页" }));
+    await user.click(screen.getByRole("button", { name: "战斗" }));
+    await user.click(screen.getByRole("button", { name: "强化任务" }));
+    expect(screen.getByRole("button", { name: "截取游戏画面" })).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "日服" }));
+    await user.click(await screen.findByRole("menuitemradio", { name: "国服" }));
+    await screen.findByRole("button", { name: "国服" });
+    expect(screen.getByRole("button", { name: "截取游戏画面" })).toBeEnabled();
+    await user.click(screen.getByRole("radio", { name: "按顺序完成所有强化任务" }));
+    expect(screen.getByRole("button", { name: "开始强化任务" })).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "国服" }));
+    await user.click(await screen.findByRole("menuitemradio", { name: "日服" }));
+    await screen.findByRole("button", { name: "日服" });
+    expect(screen.getByRole("button", { name: "开始强化任务" })).toBeEnabled();
+    expect(screen.getByRole("radio", { name: "按顺序完成所有强化任务" })).toBeChecked();
+  });
+
+  it.each(["日服", "国服"])("opens Interlude automation from the %s battle menu", async (server) => {
+    installAppMock("project-1");
+    const user = userEvent.setup();
+    renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await screen.findByText("第一套");
+    if (server === "国服") {
+      await user.click(screen.getByRole("button", { name: "日服" }));
+      await user.click(await screen.findByRole("menuitemradio", { name: "国服" }));
+      await screen.findByRole("button", { name: "国服" });
+    }
+    await user.click(screen.getByRole("button", { name: "主页" }));
+    await user.click(screen.getByRole("button", { name: "战斗" }));
+    await user.click(screen.getByRole("button", { name: "幕间物语" }));
+    expect(screen.getByText("幕间物语")).toBeInTheDocument();
+    await user.click(screen.getByRole("radio", { name: /完成所有可打幕间/ }));
+    if (server === "国服") {
+      await user.click(screen.getByRole("button", { name: "开始幕间物语" }));
+      expect(invoke).toHaveBeenCalledWith("start_interlude_automation", expect.objectContaining({
+        workflow: { mode: "all", captureId: null, candidateId: null },
+      }));
+    } else {
+      // 幕间物语自动化首版仅支持国服；日服入口只做展示。
+      expect(screen.getByText("幕间物语自动化首版仅支持国服。")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "开始幕间物语" })).toBeDisabled();
+      expect(invoke).not.toHaveBeenCalledWith("start_interlude_automation", expect.anything());
+    }
+  });
+
+  it("keeps the current server and rank-up workflow when the server switch is rejected", async () => {
+    installAppMock("project-1", { serverChangeError: "runner is busy" });
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const user = userEvent.setup();
+    renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await screen.findByText("第一套");
+    await user.click(screen.getByRole("button", { name: "主页" }));
+    await user.click(screen.getByRole("button", { name: "战斗" }));
+    await user.click(screen.getByRole("button", { name: "强化任务" }));
+    await user.click(screen.getByRole("radio", { name: "按顺序完成所有强化任务" }));
+    await user.click(screen.getByRole("button", { name: "日服" }));
+    await user.click(await screen.findByRole("menuitemradio", { name: "国服" }));
+    await waitFor(() => expect(errorSpy).toHaveBeenCalled());
+    expect(screen.getByRole("button", { name: "日服" })).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "按顺序完成所有强化任务" })).toBeChecked();
+    expect(screen.getByRole("button", { name: "开始强化任务" })).toBeEnabled();
+    errorSpy.mockRestore();
+  });
+
+  it("shares formation party selection and settings on the rank-up quest page", async () => {
+    installAppMock("project-1");
+    const user = userEvent.setup();
+    renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await screen.findByText("第一套");
+    await user.click(screen.getByRole("button", { name: "主页" }));
+    await user.click(screen.getByRole("button", { name: "战斗" }));
+    await user.click(screen.getByRole("button", { name: "强化任务" }));
+    await user.click(screen.getByRole("button", { name: "第一套" }));
+    await user.type(screen.getByRole("textbox", { name: "搜索队伍" }), "第二");
+    await user.click(screen.getByRole("button", { name: /第二套/ }));
+    expect(invoke).toHaveBeenCalledWith("set_active_project_id", { activeProjectId: "project-2" });
+    expect(screen.getByRole("button", { name: "第二套" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "队伍操作" }));
+    await user.click(screen.getByRole("menuitem", { name: "队伍设置" }));
+    expect(screen.getByRole("dialog", { name: "队伍设置" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "关闭队伍设置" }));
+    expect(screen.getByRole("heading", { name: "强化任务" })).toBeInTheDocument();
   });
 
   it("keeps the team page as the startup view and routes through the home battle menu", async () => {
@@ -876,35 +1179,97 @@ describe("App active project restore", () => {
     expect(await screen.findByText("第一套")).toBeInTheDocument();
   });
 
-  it("opens the software update dialog over resource management after a manual check", async () => {
-    let resourceHandler: (() => void) | null = null;
-    let updateHandler: (() => void) | null = null;
-    vi.mocked(listen).mockImplementation(async (event, handler) => {
-      if (event === "resource-manager-requested") {
-        resourceHandler = () =>
-          handler({
-            event: "resource-manager-requested",
-            id: 0,
-            payload: null,
-          } as Parameters<typeof handler>[0]);
-      }
-      if (event === "updater-check-requested") {
-        updateHandler = () =>
-          handler({
-            event: "updater-check-requested",
-            id: 0,
-            payload: null,
-          } as Parameters<typeof handler>[0]);
-      }
-      return () => {};
-    });
-    const downloadAndInstall = vi.fn().mockResolvedValue(undefined);
-    vi.mocked(check).mockResolvedValue({
+  it.each(["daily", "manual"] as const)("opens release notes only for an available update after a %s check", async (source) => {
+    const checkManually = captureManualUpdateCheck();
+    installAppMock("project-1", { shouldCheckUpdatesToday: source === "daily" });
+    const notes = "v0.8.0\n\n### 修复\n\n- **启动问题**\n  - 改进 `mash` 启动流程。\n\nv0.7.27\n\n1. 提升识别稳定性。";
+    vi.mocked(checkApplicationUpdate).mockResolvedValue({
       version: "0.8.0",
       currentVersion: "0.7.26",
-      downloadAndInstall,
+      body: notes,
+      close: vi.fn().mockResolvedValue(undefined),
     } as unknown as Update);
-    installAppMock("project-1");
+    const user = userEvent.setup();
+
+    renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await screen.findByText("第一套");
+    if (source === "manual") {
+      expect(screen.queryByRole("button", { name: "更新日志" })).not.toBeInTheDocument();
+      await act(async () => checkManually());
+    }
+
+    const panel = await screen.findByRole("region", { name: "更新日志" });
+    const log = within(panel);
+    expect(log.getAllByRole("heading", { level: 2 }).map((heading) => heading.textContent))
+      .toEqual(["v0.8.0", "v0.7.27"]);
+    expect(log.getByRole("heading", { name: "修复" })).toBeVisible();
+    const parentItem = log.getByText("启动问题").closest("li");
+    expect(parentItem).toBeInTheDocument();
+    expect(log.getByText("启动问题").tagName).toBe("STRONG");
+    expect(log.getByText("mash").tagName).toBe("CODE");
+    expect(parentItem?.querySelector("ul li")).toHaveTextContent("改进 mash 启动流程。");
+    expect(log.getByText("提升识别稳定性。").closest("ol")).toBeInTheDocument();
+    const tab = screen.getByRole("button", { name: "更新日志" });
+    expect(tab).toHaveAttribute("aria-pressed", "true");
+    await user.click(screen.getByRole("button", { name: "操作日志" }));
+    expect(panel).not.toBeInTheDocument();
+    await user.click(tab);
+    expect(screen.getByRole("region", { name: "更新日志" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "关闭操作日志" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "关闭更新日志" }));
+    expect(tab).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it.each(["daily", "manual"] as const)("keeps the release notes tab hidden when a %s check finds no update", async (source) => {
+    const checkManually = captureManualUpdateCheck();
+    installAppMock("project-1", { shouldCheckUpdatesToday: source === "daily" });
+
+    renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await screen.findByText("第一套");
+    if (source === "manual") {
+      await act(async () => checkManually());
+      expect(screen.getByText("当前已是最新版本")).toBeVisible();
+    } else {
+      await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+        "mark_update_checked_today", { date: expect.any(String) },
+      ));
+    }
+    expect(screen.queryByRole("button", { name: "更新日志" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "更新日志" })).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["download", "下载连接中断"],
+    ["busy", "请先停止设备任务"],
+    ["installer", "安装器启动失败"],
+  ] as const)("reserves the updater only after download and retries a %s failure", async (failure, message) => {
+    const checkManually = captureManualUpdateCheck();
+    let finishDownload!: () => void;
+    const pendingDownload = new Promise<void>((resolve) => { finishDownload = resolve; });
+    const download = vi.fn(async (onEvent: (event: DownloadEvent) => void) => {
+      await pendingDownload;
+      onEvent({ event: "Finished" });
+    });
+    const install = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    const beginApplicationUpdate = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    if (failure === "download") {
+      download.mockImplementationOnce(async () => {
+        await pendingDownload;
+        throw new Error(message);
+      });
+    } else if (failure === "busy") {
+      beginApplicationUpdate.mockRejectedValueOnce(new Error(message));
+    } else {
+      install.mockRejectedValueOnce(new Error(message));
+    }
+    vi.mocked(checkApplicationUpdate).mockResolvedValue({
+      version: "0.8.0",
+      currentVersion: "0.7.26",
+      download,
+      install,
+      close: vi.fn().mockResolvedValue(undefined),
+    } as unknown as Update);
+    installAppMock("project-1", { beginApplicationUpdate });
     const user = userEvent.setup();
 
     renderWithTheme(
@@ -913,19 +1278,37 @@ describe("App active project restore", () => {
 
     expect(await screen.findByText("第一套")).toBeInTheDocument();
     await act(async () => {
-      resourceHandler?.();
-    });
-    expect(await screen.findByText("CV 运行时")).toBeInTheDocument();
-
-    await act(async () => {
-      updateHandler?.();
+      checkManually();
     });
 
-    expect(await screen.findByText("发现软件更新")).toBeInTheDocument();
+    expect(await screen.findByRole("region", { name: "更新日志" })).toBeVisible();
+    expect(screen.getByText("该版本暂无更新说明。")).toBeVisible();
     expect(screen.getByText("Mash 0.8.0 已可用，当前版本为 0.7.26。")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "立即更新" }));
+    await user.click(screen.getByRole("button", { name: "更新" }));
 
-    expect(downloadAndInstall).toHaveBeenCalledTimes(1);
+    expect(download).toHaveBeenCalledTimes(1);
+    expect(beginApplicationUpdate).not.toHaveBeenCalled();
+    expect(install).not.toHaveBeenCalled();
+    await act(async () => finishDownload());
+    expect(await screen.findByText(new RegExp(`更新失败：.*${message}`))).toBeVisible();
+    expect(beginApplicationUpdate).toHaveBeenCalledTimes(failure === "download" ? 0 : 1);
+    expect(install).toHaveBeenCalledTimes(failure === "installer" ? 1 : 0);
+
+    await user.click(screen.getByRole("button", { name: "更新" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "更新日志" })).not.toBeInTheDocument());
+    expect(screen.queryByRole("region", { name: "更新日志" })).not.toBeInTheDocument();
+    expect(download).toHaveBeenCalledTimes(failure === "download" ? 2 : 1);
+    expect(install).toHaveBeenCalledTimes(failure === "installer" ? 2 : 1);
+    const reservations = vi.mocked(invoke).mock.calls.map(([command]) => command).filter(
+      (command) => command === "begin_application_update" || command === "finish_application_update",
+    );
+    const successfulAttempt = ["begin_application_update", "finish_application_update"];
+    const firstAttempt = {
+      download: [],
+      busy: ["begin_application_update"],
+      installer: successfulAttempt,
+    }[failure];
+    expect(reservations).toEqual([...firstAttempt, ...successfulAttempt]);
   });
 
   it("opens settings as a page, switches sections and returns to the selected project", async () => {
@@ -938,9 +1321,12 @@ describe("App active project restore", () => {
 
     expect(await screen.findByText("第一套")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "设置" }));
+    const settingsItem = await revealSettings(user);
+    expect(screen.queryByRole("main", { name: "设置" })).not.toBeInTheDocument();
+    expect(screen.getByText("第一套")).toBeVisible();
+    await user.click(settingsItem);
 
-    expect(await screen.findByText("宝具识别方式")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "外观" })).toBeInTheDocument();
     expect(screen.getByRole("main", { name: "设置" })).toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(screen.getByText("第一套")).not.toBeVisible();
@@ -991,7 +1377,7 @@ describe("App active project restore", () => {
     mockInvoke(async (cmd: string) => {
       switch (cmd) {
         case "get_packet_capture_workspace":
-        return { capture: { phase: "idle", serial: null, message: "" }, history: { records: [], defaultRecordId: null } };
+        return { capture: { phase: "idle", serial: null, message: "", warnings: [], retryAfterMs: 1000 }, history: { revision: 0, records: [], defaultRecordId: null } };
       case "setup_packet_capture":
         return { serial: "device", packageName: "com.bilibili.fatego", reqableVersion: "3.3.5", message: "环境配置完成" };
       case "get_runtime_status":
@@ -1057,7 +1443,7 @@ describe("App active project restore", () => {
       if (cmd === "save_adb_screenshot") return "/tmp/mash-screenshot.png";
       switch (cmd) {
         case "get_packet_capture_workspace":
-        return { capture: { phase: "idle", serial: null, message: "" }, history: { records: [], defaultRecordId: null } };
+        return { capture: { phase: "idle", serial: null, message: "", warnings: [], retryAfterMs: 1000 }, history: { revision: 0, records: [], defaultRecordId: null } };
       case "setup_packet_capture":
         return { serial: "device", packageName: "com.bilibili.fatego", reqableVersion: "3.3.5", message: "环境配置完成" };
       case "get_runtime_status":

@@ -2,11 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { digest } from "../release-artifacts.mjs";
-import { runCommand, gitCommand, resolveTagCommit, hashBytes } from "./common.mjs";
-import { releaseNotes } from "./plan.mjs";
+import { runCommand, gitCommand, resolveTagCommit, hashBytes, releaseTag } from "./common.mjs";
+import { releaseNotes } from "../release-notes.mjs";
 
 export function publishTags(receipt) {
-  const tags = [{ name: `v${receipt.plan.appVersion}`, commit: receipt.releaseSha }];
+  const tags = [{ name: releaseTag(receipt.plan), commit: receipt.releaseSha }];
   for (const tag of tags) {
     const existingCommit = resolveTagCommit(tag.name);
     if (existingCommit && existingCommit !== tag.commit) {
@@ -20,6 +20,8 @@ export function publishTags(receipt) {
 }
 
 function githubReleases(receipt, directory) {
+  const { plan } = receipt;
+  const beta = plan.channel === "beta";
   const appFiles = [path.join(directory, "app-release.json")];
   for (const build of receipt.builds) {
     for (const file of build.files) {
@@ -28,10 +30,13 @@ function githubReleases(receipt, directory) {
   }
   const releases = [
     {
-      tag: `v${receipt.plan.appVersion}`,
-      title: `Mash v${receipt.plan.appVersion}`,
+      tag: releaseTag(plan),
+      title: `${plan.productName} v${plan.appVersion}`,
       files: appFiles,
-      notes: releaseNotes(fs.readFileSync("CHANGELOG.md", "utf8"), receipt.plan.appVersion),
+      notes: beta
+        ? `Built from main commit \`${plan.sourceSha}\`.`
+        : releaseNotes(fs.readFileSync("CHANGELOG.md", "utf8"), plan.appVersion),
+      beta,
     },
   ];
   return releases;
@@ -65,6 +70,7 @@ function ensureGithubRelease(release, workDirectory, gh) {
     release.tag,
     "--verify-tag",
     "--draft",
+    ...(release.beta ? ["--prerelease", "--latest=false"] : []),
     "--title",
     release.title,
     "--notes-file",
@@ -74,7 +80,8 @@ function ensureGithubRelease(release, workDirectory, gh) {
 }
 
 function verifyGithubAsset(release, existing, file, workDirectory, gh) {
-  const name = path.basename(file);
+  // GitHub replaces spaces with periods in uploaded asset names.
+  const name = path.basename(file).replaceAll(" ", ".");
   const assetExists = existing.assets.some((asset) => asset.name === name);
   if (!assetExists) {
     if (!existing.isDraft) {
@@ -102,8 +109,8 @@ export function publishGithub(receipt, directory, gh = (args) => runCommand("gh"
     }
     // Verify every attachment before publishing.
     for (const release of releases) {
-      const latestFlag = "--latest";
-      gh(["release", "edit", release.tag, "--draft=false", latestFlag]);
+      const releaseFlags = release.beta ? ["--prerelease", "--latest=false"] : ["--latest"];
+      gh(["release", "edit", release.tag, "--draft=false", ...releaseFlags]);
     }
   } finally {
     fs.rmSync(workDirectory, { recursive: true, force: true });

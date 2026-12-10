@@ -5,6 +5,8 @@ use crate::{adb::Adb, platform, Server};
 use std::path::Path;
 use std::time::Duration;
 
+mod account_inventory;
+pub(crate) use account_inventory::AccountInventory;
 mod capture;
 mod certificate;
 mod client;
@@ -12,6 +14,7 @@ mod clipboard;
 mod configuration;
 mod credentials;
 mod history;
+mod import;
 mod inventory;
 mod lifecycle;
 mod onboarding;
@@ -19,19 +22,22 @@ mod picture_in_picture;
 mod response;
 mod stop;
 mod target;
+mod version;
 pub(crate) use capture::{start_capture, CaptureStarted};
 pub(crate) use configuration::{configure, CaptureConfiguration};
-pub(crate) use credentials::ApiKeyStore;
-pub(crate) use history::{CaptureHistoryState, CaptureRecord, HistoryStore};
-pub(crate) use lifecycle::stop_task;
-pub(crate) use response::{ResponseState, ResponseStatus, ResponseStore};
+pub(crate) use credentials::{ApiKeyStore, AuthorizationPrompt, AuthorizationStore};
+pub(crate) use history::{AutofillSource, CaptureHistoryState, CaptureRecord, HistoryStore};
+pub(crate) use import::{CaptureImportPreview, CaptureImportResult, CaptureImports};
+pub(crate) use lifecycle::{stop_task, StopIntent};
+pub(crate) use response::{ResponseStatus, ResponseStore};
 pub(crate) use target::{CaptureAppList, CaptureClientContext, CaptureTargetStore};
 #[cfg(test)]
 mod root_tests;
 #[cfg(test)]
 mod tests;
 
-const CERT_PATHS: [&str; 2] = [
+const CERT_PATHS: [&str; 3] = [
+    "/data/user/0/com.reqable.android/files/certificate/reqable-ca.crt",
     "/data/user/0/com.reqable.android/files/certificate/reqable-root.crt",
     "/sdcard/Android/data/com.reqable.android/files/certificate/reqable-root.crt",
 ];
@@ -113,7 +119,12 @@ fn setup_controlled_using(
             cancellation,
         )
         .map_err(|error| format!("证书已安装，环境配置未完成：{error}"))?;
-        log(LogLevel::Info, "已关闭并验证 Reqable 的系统画中画权限");
+        for warning in &configured.warnings {
+            log(LogLevel::Warn, warning);
+        }
+        if configured.warnings.is_empty() {
+            log(LogLevel::Info, "已关闭并验证 Reqable 的系统画中画权限");
+        }
         configured.message = "环境配置完成，请点击开始按钮（设备重启后可能需要重新配置）".into();
         Ok(configured)
     })();

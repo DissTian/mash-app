@@ -1,15 +1,16 @@
 //! Standalone interlude task configuration, page capture, and startup.
 
 use crate::adb;
-use crate::commands::automation::start_automation_with_project;
+use crate::commands::automation::{start_battle, BattleStart};
 use crate::commands::debug::{ensure_debug_sidecar, DebugSidecar};
 use crate::commands::settings::AdbDeviceSettings;
 use crate::device_operation::DeviceOperationCoordinator;
 use crate::models::Project;
-use crate::paths::{app_data_dir, interlude_task_config_path};
+use crate::paths::{interlude_task_config_path, profile_data_dir};
+use crate::profiles::shared_resources::ProfileWork;
 use crate::runner::{
     InterludeQuestMode, InterludeStartRequest, InterludeTarget, InterludeTaskConfig,
-    InterludeWorkflowConfig, RunConfig, RunnerHandle,
+    InterludeWorkflowConfig, RunConfig,
 };
 use crate::screen::{InterludeQuestRow, Screen};
 use crate::server::Server;
@@ -17,7 +18,6 @@ use crate::storage::{read_json_or_default, write_json_atomic};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use tauri::Manager;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -40,14 +40,14 @@ pub(crate) struct InterludeCaptureResult {
 
 #[tauri::command]
 pub(crate) fn get_interlude_task_config(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
 ) -> Result<InterludeTaskConfig, String> {
     read_json_or_default(&interlude_task_config_path(&app), "幕间任务配置")
 }
 
 #[tauri::command]
 pub(crate) fn save_interlude_task_config(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     task: InterludeTaskConfig,
 ) -> Result<(), String> {
     write_json_atomic(&interlude_task_config_path(&app), &task, "幕间任务配置")
@@ -55,13 +55,14 @@ pub(crate) fn save_interlude_task_config(
 
 #[tauri::command]
 pub(crate) fn capture_interlude_page(
-    app: tauri::AppHandle,
-    adb_settings: tauri::State<'_, Mutex<AdbDeviceSettings>>,
-    server_state: tauri::State<'_, Mutex<Server>>,
-    coordinator: tauri::State<'_, DeviceOperationCoordinator>,
-    debug_sidecar: tauri::State<'_, DebugSidecar>,
-    capture_state: tauri::State<'_, InterludeCaptureState>,
+    app: crate::ProfileApp,
+    adb_settings: crate::ProfileState<Mutex<AdbDeviceSettings>>,
+    server_state: crate::ProfileState<Mutex<Server>>,
+    coordinator: crate::ProfileState<DeviceOperationCoordinator>,
+    debug_sidecar: crate::ProfileState<DebugSidecar>,
+    capture_state: crate::ProfileState<InterludeCaptureState>,
 ) -> Result<InterludeCaptureResult, String> {
+    let _work = app.state::<ProfileWork>().reserve_io()?;
     coordinator.require_idle()?;
     let server = *server_state.lock().unwrap();
     if server != Server::Cn {
@@ -99,7 +100,7 @@ pub(crate) fn capture_interlude_page(
     for (index, row) in rows.iter_mut().enumerate() {
         row.candidate_id = format!("{capture_id}:{index}");
     }
-    let dir = app_data_dir(&app).join("debug").join("interlude-quest");
+    let dir = profile_data_dir(&app).join("debug").join("interlude-quest");
     fs::create_dir_all(&dir).map_err(|error| format!("创建幕间任务截图目录失败: {error}"))?;
     let image_path = dir.join(format!("capture-{capture_id}.png"));
     fs::copy(&temporary, &image_path).map_err(|error| format!("保存幕间任务截图失败: {error}"))?;
@@ -123,13 +124,10 @@ pub(crate) fn capture_interlude_page(
 
 #[tauri::command]
 pub(crate) fn start_interlude_automation(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     mut task: InterludeTaskConfig,
     workflow: InterludeStartRequest,
-    handle_state: tauri::State<'_, Mutex<RunnerHandle>>,
-    coordinator: tauri::State<'_, DeviceOperationCoordinator>,
-    debug_state: tauri::State<'_, DebugSidecar>,
-    capture_state: tauri::State<'_, InterludeCaptureState>,
+    capture_state: crate::ProfileState<InterludeCaptureState>,
 ) -> Result<(), String> {
     let server = *app.state::<Mutex<Server>>().lock().unwrap();
     if server != Server::Cn {
@@ -138,23 +136,21 @@ pub(crate) fn start_interlude_automation(
     task.mode = workflow.mode;
     let target = resolve_interlude_target(&workflow, &capture_state)?;
     write_json_atomic(&interlude_task_config_path(&app), &task, "幕间任务配置")?;
-    let config = interlude_run_config(&task)?;
-    let workflow_config = InterludeWorkflowConfig {
+    let mut config = interlude_run_config(&task)?;
+    config.interlude_quest = Some(InterludeWorkflowConfig {
         task: task.clone(),
         target,
-    };
-    let mut config = config;
-    config.interlude_quest = Some(workflow_config);
+    });
     config.skip_team_verification = true;
     let project = interlude_project(&task)?;
-    start_automation_with_project(
+    start_battle(
         &app,
-        config,
-        Some(project),
-        &handle_state,
-        &coordinator,
-        &debug_state,
+        BattleStart::Interlude {
+            config,
+            project,
+        },
     )
+    .map(|_| ())
 }
 
 fn resolve_interlude_target(

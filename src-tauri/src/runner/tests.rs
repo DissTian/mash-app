@@ -135,6 +135,7 @@ fn command_card_with_state(
         crit_chance: crit,
         support_icon_score: None,
         support_icon_region: None,
+        command_code: None,
     }
 }
 
@@ -308,6 +309,15 @@ fn bond_result_stop_action_continues_when_max_level_read_fails() {
         bond_result_stop_action(true, None, false, true),
         BondResultStopAction::Continue
     );
+}
+
+#[test]
+fn command_card_presentation_wait_is_skipped_for_card_np_detection() {
+    use crate::commands::settings::NoblePhantasmDetectionMode::{Card, Gauge, GaugeBeforeAttack};
+
+    assert!(!should_wait_for_command_card_presentation(Card));
+    assert!(should_wait_for_command_card_presentation(Gauge));
+    assert!(should_wait_for_command_card_presentation(GaugeBeforeAttack));
 }
 
 #[test]
@@ -859,7 +869,7 @@ fn frontline_member(
     Some(PartyMemberRuntime {
         member_id: Some(member_id.into()),
         slot_index,
-        servant_id,
+        servant_id: Some(servant_id),
         is_support,
     })
 }
@@ -897,6 +907,30 @@ fn support_search_worker_releases_only_after_a_confirmed_screen_exit() {
         Screen::Battle,
         Screen::TeamConfirm
     ));
+}
+
+#[test]
+fn support_selection_waits_two_seconds_on_entry_and_each_reentry() {
+    use super::engine::support_select_entry_wait;
+
+    for previous in [Screen::Unknown, Screen::RankUpQuest, Screen::TeamConfirm] {
+        assert_eq!(
+            support_select_entry_wait(previous, Screen::SupportSelect),
+            Some(Duration::from_secs(2))
+        );
+    }
+    assert_eq!(
+        support_select_entry_wait(Screen::SupportSelect, Screen::SupportSelect),
+        None
+    );
+    assert_eq!(
+        support_select_entry_wait(Screen::SupportSelect, Screen::Unknown),
+        None
+    );
+    assert_eq!(
+        support_select_entry_wait(Screen::RankUpQuest, Screen::TeamConfirm),
+        None
+    );
 }
 
 #[test]
@@ -3264,6 +3298,36 @@ fn normal_current_party_ids_apply_previous_scene_np_retreat_before_attack() {
 }
 
 #[test]
+fn normal_current_party_ids_replace_matsunaga_after_his_np() {
+    let scene = normal_scene(
+        "scene_1",
+        vec![
+            normal_turn(
+                vec![],
+                vec![AttackCard {
+                    id: "matsunaga_np".into(),
+                    card: Some("servant_2_np".into()),
+                    member_id: None,
+                    servant_id: None,
+                    is_support: false,
+                }],
+            ),
+            normal_turn(vec![], vec![]),
+        ],
+    );
+    let initial = [Some(284), Some(486), Some(315), Some(211), None, None];
+
+    assert_eq!(
+        normal_current_party_ids_from(initial, std::slice::from_ref(&scene), 0, 0, Some((0, 0))),
+        [Some(284), Some(486), Some(315)]
+    );
+    assert_eq!(
+        normal_current_party_ids_from(initial, &[scene], 0, 1, Some((0, 1))),
+        [Some(284), Some(211), Some(315)]
+    );
+}
+
+#[test]
 fn normal_current_party_ids_do_not_apply_current_scene_np_before_attack() {
     let scene = normal_scene(
         "scene_1",
@@ -3375,26 +3439,28 @@ fn grand_auto_order_change_targets_front_servant_with_most_cards() {
         command_card(3, Some(30), Some("a"), None),
         command_card(4, Some(10), Some("b"), None),
     ];
-    let action = grand_auto_order_change_action(
-        &cards,
-        &[Some(10), Some(20), Some(30)],
-        &[false, false, false],
-        &[grand_config_at(4, 99, "buster", "damage")],
-        GrandClass::Saber,
-    )
-    .unwrap();
+    for grand_class in [GrandClass::Saber, GrandClass::Caster] {
+        let action = grand_auto_order_change_action(
+            &cards,
+            &[Some(10), Some(20), Some(30)],
+            &[false, false, false],
+            &[grand_config_at(4, 99, "buster", "damage")],
+            grand_class,
+        )
+        .unwrap();
 
-    match action {
-        Action::Equipment {
-            skill,
-            order_change: Some(order_change),
-            ..
-        } => {
-            assert_eq!(skill.as_deref(), Some("skill_3"));
-            assert_eq!(order_change.front.as_deref(), Some("servant_1"));
-            assert_eq!(order_change.back.as_deref(), Some("servant_5"));
+        match action {
+            Action::Equipment {
+                skill,
+                order_change: Some(order_change),
+                ..
+            } => {
+                assert_eq!(skill.as_deref(), Some("skill_3"));
+                assert_eq!(order_change.front.as_deref(), Some("servant_1"));
+                assert_eq!(order_change.back.as_deref(), Some("servant_5"));
+            }
+            _ => panic!("expected auto Order Change action"),
         }
-        _ => panic!("expected auto Order Change action"),
     }
 }
 
@@ -3889,13 +3955,13 @@ fn startup_action_member_id_resolves_after_team_reorder() {
         Some(PartyMemberRuntime {
             member_id: Some("slot-a".into()),
             slot_index: 0,
-            servant_id: 10,
+            servant_id: Some(10),
             is_support: false,
         }),
         Some(PartyMemberRuntime {
             member_id: Some("slot-b".into()),
             slot_index: 1,
-            servant_id: 20,
+            servant_id: Some(20),
             is_support: false,
         }),
         None,
@@ -3907,13 +3973,13 @@ fn startup_action_member_id_resolves_after_team_reorder() {
         Some(PartyMemberRuntime {
             member_id: Some("slot-b".into()),
             slot_index: 1,
-            servant_id: 20,
+            servant_id: Some(20),
             is_support: false,
         }),
         Some(PartyMemberRuntime {
             member_id: Some("slot-a".into()),
             slot_index: 0,
-            servant_id: 10,
+            servant_id: Some(10),
             is_support: false,
         }),
         None,
@@ -3974,7 +4040,7 @@ fn runtime_member(
     PartyMemberRuntime {
         member_id: Some(member_id.into()),
         slot_index,
-        servant_id,
+        servant_id: Some(servant_id),
         is_support,
     }
 }
@@ -4202,6 +4268,7 @@ fn auto_order_change_startup_flow_replays_control_after_swap() {
         control_actions: vec![first_control, second_control],
         turns: vec![crate::AdvancedBattleTurn {
             id: "turn_1".into(),
+            grand_card_strategy: None,
             actions: vec![startup],
         }],
         startup_actions: Vec::new(),
@@ -4263,14 +4330,17 @@ fn advanced_startup_flow_interleaves_multi_turn_actions_and_later_controls() {
         turns: vec![
             crate::AdvancedBattleTurn {
                 id: "turn_1".into(),
+                grand_card_strategy: None,
                 actions: vec![turn_action("turn_1")],
             },
             crate::AdvancedBattleTurn {
                 id: "turn_2".into(),
+                grand_card_strategy: None,
                 actions: vec![turn_action("turn_2")],
             },
             crate::AdvancedBattleTurn {
                 id: "turn_3".into(),
+                grand_card_strategy: None,
                 actions: vec![turn_action("turn_3")],
             },
         ],
@@ -4317,10 +4387,12 @@ fn advanced_turn_actions_supports_legacy_and_multi_turn_scenes() {
     scene.turns = vec![
         crate::AdvancedBattleTurn {
             id: "turn_1".into(),
+            grand_card_strategy: None,
             actions: Vec::new(),
         },
         crate::AdvancedBattleTurn {
             id: "turn_2".into(),
+            grand_card_strategy: None,
             actions: vec![Action::EnemyTarget {
                 id: "second".into(),
                 target: Some("enemy_2".into()),
@@ -4973,7 +5045,13 @@ fn extra_picks(
 
 #[test]
 fn extra_grand_dual_np_prefers_same_color_and_main_deputy_order() {
-    for grand_class in [GrandClass::Extra1Fire, GrandClass::Assassin] {
+    for grand_class in [
+        GrandClass::Extra1Fire,
+        GrandClass::Assassin,
+        GrandClass::Archer,
+        GrandClass::Rider,
+        GrandClass::Caster,
+    ] {
         let picks = extra_picks(
             grand_class,
             vec![
@@ -4993,8 +5071,62 @@ fn extra_grand_dual_np_prefers_same_color_and_main_deputy_order() {
 }
 
 #[test]
+fn shared_default_dual_np_prefers_exquisite_before_unrestricted_filler() {
+    for grand_class in [
+        GrandClass::Archer,
+        GrandClass::Rider,
+        GrandClass::Caster,
+        GrandClass::Assassin,
+        GrandClass::Extra1Fire,
+        GrandClass::Extra1Earth,
+        GrandClass::Extra2Wind,
+        GrandClass::Extra2Water,
+    ] {
+        let picks = extra_picks(
+            grand_class,
+            vec![
+                command_card(0, Some(30), Some("b"), None),
+                command_card(1, Some(20), Some("q"), None),
+                command_card(2, Some(30), Some("b"), None),
+            ],
+            vec![np_slot(0, true), np_slot(1, true), np_slot(2, false)],
+            vec![
+                grand_config(10, "arts", "damage"),
+                grand_config_at(1, 20, "buster", "damage"),
+            ],
+        );
+
+        assert_eq!(pick_labels(&picks), vec!["NP0", "NP1", "C1"]);
+    }
+}
+
+#[test]
+fn shared_default_dual_np_fallback_precedes_main_brave_chain() {
+    let picks = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("a"), None),
+            command_card(1, Some(10), Some("a"), None),
+            command_card(2, Some(30), Some("a"), None),
+        ],
+        vec![np_slot(0, true), np_slot(1, true), np_slot(2, false)],
+        vec![
+            grand_config(10, "arts", "damage"),
+            grand_config_at(1, 20, "buster", "damage"),
+        ],
+    );
+
+    assert_eq!(pick_labels(&picks), vec!["NP0", "NP1", "C0"]);
+}
+
+#[test]
 fn extra_grand_main_np_prefers_same_color_brave_chain_before_fallback() {
-    for grand_class in [GrandClass::Extra2Wind, GrandClass::Assassin] {
+    for grand_class in [
+        GrandClass::Extra2Wind,
+        GrandClass::Assassin,
+        GrandClass::Archer,
+        GrandClass::Caster,
+    ] {
         let picks = extra_picks(
             grand_class,
             vec![
@@ -5015,8 +5147,199 @@ fn extra_grand_main_np_prefers_same_color_brave_chain_before_fallback() {
 }
 
 #[test]
-fn extra_earth_without_optional_single_skips_single_related_rules() {
-    for grand_class in [GrandClass::Extra1Earth, GrandClass::Assassin] {
+fn shared_default_main_brave_prefers_exquisite_before_unrestricted_cards() {
+    let picks = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("b"), None),
+            command_card(1, Some(10), Some("q"), None),
+            command_card(2, Some(30), Some("a"), None),
+            command_card(3, Some(30), Some("a"), None),
+            command_card(4, Some(30), Some("b"), None),
+        ],
+        vec![np_slot(0, true), np_slot(1, false), np_slot(2, false)],
+        vec![grand_config(10, "arts", "damage")],
+    );
+
+    assert_eq!(pick_labels(&picks), vec!["NP0", "C0", "C1"]);
+
+    let unrestricted = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("b"), None),
+            command_card(1, Some(10), Some("b"), None),
+            command_card(2, Some(30), Some("a"), None),
+            command_card(3, Some(30), Some("a"), None),
+            command_card(4, Some(30), Some("q"), None),
+        ],
+        vec![np_slot(0, true), np_slot(1, false), np_slot(2, false)],
+        vec![grand_config(10, "arts", "damage")],
+    );
+
+    assert_eq!(pick_labels(&unrestricted), vec!["NP0", "C0", "C1"]);
+}
+
+#[test]
+fn shared_default_main_np_uses_same_then_exquisite_then_unrestricted_cards() {
+    let same_color = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("a"), None),
+            command_card(1, Some(30), Some("a"), None),
+            command_card(2, Some(30), Some("b"), None),
+            command_card(3, Some(30), Some("q"), None),
+        ],
+        vec![np_slot(0, true), np_slot(1, false), np_slot(2, false)],
+        vec![grand_config(10, "arts", "damage")],
+    );
+    assert_eq!(pick_labels(&same_color), vec!["NP0", "C0", "C1"]);
+
+    let exquisite = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("b"), None),
+            command_card(1, Some(30), Some("q"), None),
+            command_card(2, Some(30), Some("b"), None),
+            command_card(3, Some(30), Some("q"), None),
+        ],
+        vec![np_slot(0, true), np_slot(1, false), np_slot(2, false)],
+        vec![grand_config(10, "arts", "damage")],
+    );
+    assert_eq!(pick_labels(&exquisite), vec!["NP0", "C0", "C1"]);
+
+    let unrestricted = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("b"), None),
+            command_card(1, Some(30), Some("b"), None),
+            command_card(2, Some(30), Some("b"), None),
+            command_card(3, Some(30), Some("b"), None),
+        ],
+        vec![np_slot(0, true), np_slot(1, false), np_slot(2, false)],
+        vec![grand_config(10, "arts", "damage")],
+    );
+    assert_eq!(pick_labels(&unrestricted), vec!["NP0", "C0", "C1"]);
+}
+
+#[test]
+fn shared_default_deputy_np_uses_same_then_exquisite_then_unrestricted_cards() {
+    let same_color = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("a"), None),
+            command_card(1, Some(20), Some("a"), None),
+            command_card(2, Some(30), Some("b"), None),
+            command_card(3, Some(30), Some("q"), None),
+        ],
+        vec![np_slot(0, false), np_slot(1, true), np_slot(2, false)],
+        vec![
+            grand_config(10, "arts", "damage"),
+            grand_config_at(1, 20, "arts", "damage"),
+        ],
+    );
+    assert_eq!(pick_labels(&same_color), vec!["NP1", "C0", "C1"]);
+
+    let exquisite = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("a"), None),
+            command_card(1, Some(30), Some("q"), None),
+            command_card(2, Some(30), Some("b"), None),
+        ],
+        vec![np_slot(0, false), np_slot(1, true), np_slot(2, false)],
+        vec![
+            grand_config(10, "arts", "damage"),
+            grand_config_at(1, 20, "buster", "damage"),
+        ],
+    );
+    assert_eq!(pick_labels(&exquisite), vec!["NP1", "C0", "C1"]);
+
+    let unrestricted = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("b"), None),
+            command_card(1, Some(10), Some("b"), None),
+            command_card(2, Some(20), Some("b"), None),
+            command_card(3, Some(30), Some("b"), None),
+        ],
+        vec![np_slot(0, false), np_slot(1, true), np_slot(2, false)],
+        vec![
+            grand_config(10, "arts", "damage"),
+            grand_config_at(1, 20, "arts", "damage"),
+        ],
+    );
+    assert_eq!(pick_labels(&unrestricted), vec!["NP1", "C0", "C1"]);
+}
+
+#[test]
+fn shared_default_command_cards_use_same_then_exquisite_then_unrestricted() {
+    let same_color = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("b"), None),
+            command_card(1, Some(10), Some("b"), None),
+            command_card(2, Some(30), Some("b"), None),
+            command_card(3, Some(30), Some("a"), None),
+            command_card(4, Some(30), Some("q"), None),
+        ],
+        Vec::new(),
+        vec![grand_config(10, "arts", "damage")],
+    );
+    assert_eq!(pick_labels(&same_color), vec!["C0", "C1", "C2"]);
+
+    let exquisite = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("b"), None),
+            command_card(1, Some(10), Some("a"), None),
+            command_card(2, Some(30), Some("q"), None),
+            command_card(3, Some(30), Some("b"), None),
+        ],
+        Vec::new(),
+        vec![grand_config(10, "arts", "damage")],
+    );
+    assert_eq!(pick_labels(&exquisite), vec!["C0", "C1", "C2"]);
+
+    let unrestricted = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("b"), None),
+            command_card(1, Some(10), Some("q"), None),
+            command_card(2, Some(30), Some("b"), None),
+            command_card(3, Some(30), Some("q"), None),
+        ],
+        Vec::new(),
+        vec![grand_config(10, "arts", "damage")],
+    );
+    assert_eq!(pick_labels(&unrestricted), vec!["C0", "C1", "C2"]);
+}
+
+#[test]
+fn shared_default_caster_original_hand_picks_arts_chain_with_main_np() {
+    let picks = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("a"), None),
+            command_card(1, Some(30), Some("q"), None),
+            command_card(2, Some(30), Some("a"), None),
+            command_card(3, Some(30), Some("a"), None),
+            command_card(4, Some(30), Some("b"), None),
+        ],
+        vec![np_slot(0, true), np_slot(1, false), np_slot(2, false)],
+        vec![grand_config(10, "arts", "damage")],
+    );
+
+    assert_eq!(pick_labels(&picks), vec!["NP0", "C0", "C2"]);
+}
+
+#[test]
+fn shared_default_main_np_exquisite_chain_uses_available_cards() {
+    for grand_class in [
+        GrandClass::Extra1Earth,
+        GrandClass::Assassin,
+        GrandClass::Archer,
+        GrandClass::Caster,
+    ] {
         let picks = extra_picks(
             grand_class,
             vec![
@@ -5029,21 +5352,26 @@ fn extra_earth_without_optional_single_skips_single_related_rules() {
             vec![grand_config(10, "buster", "damage")],
         );
 
-        assert_eq!(pick_labels(&picks), vec!["NP0", "C1", "C0"]);
+        assert_eq!(pick_labels(&picks), vec!["NP0", "C0", "C2"]);
     }
 }
 
 #[test]
-fn extra_filler_prefers_main_then_deputy_then_other_and_b_a_q() {
-    for grand_class in [GrandClass::Extra2Water, GrandClass::Assassin] {
+fn shared_default_fallback_prefers_main_then_deputy_then_other_and_b_a_q() {
+    for grand_class in [
+        GrandClass::Extra2Water,
+        GrandClass::Assassin,
+        GrandClass::Archer,
+        GrandClass::Caster,
+    ] {
         let picks = extra_picks(
             grand_class,
             vec![
-                command_card(0, Some(30), Some("a"), None),
+                command_card(0, Some(30), None, None),
                 command_card(1, Some(20), Some("b"), None),
-                command_card(2, Some(10), Some("b"), None),
-                command_card(3, Some(10), Some("q"), None),
-                command_card(4, Some(10), Some("a"), None),
+                command_card(2, Some(10), Some("q"), None),
+                command_card(3, Some(30), Some("q"), None),
+                command_card(4, Some(10), Some("b"), None),
             ],
             Vec::new(),
             vec![
@@ -5052,7 +5380,7 @@ fn extra_filler_prefers_main_then_deputy_then_other_and_b_a_q() {
             ],
         );
 
-        assert_eq!(pick_labels(&picks), vec!["C2", "C4", "C3"]);
+        assert_eq!(pick_labels(&picks), vec!["C4", "C2", "C1"]);
     }
 }
 
@@ -5069,9 +5397,9 @@ fn assassin_grand_uses_default_np_fallbacks_and_incomplete_hand_order() {
         command_card(3, Some(10), Some("a"), None),
     ];
     for (main_ready, deputy_ready, expected) in [
-        (true, true, vec!["NP0", "NP1", "C3"]),
+        (true, true, vec!["NP0", "NP1", "C2"]),
         (true, false, vec!["NP0", "C2", "C3"]),
-        (false, true, vec!["NP1", "C3", "C1"]),
+        (false, true, vec!["NP1", "C2", "C1"]),
     ] {
         let picks = extra_picks(
             GrandClass::Assassin,
@@ -5469,8 +5797,8 @@ fn custom_grand_rule_accepts_any_servant_slots() {
 }
 
 #[test]
-fn custom_grand_rule_takes_priority_before_builtin_rules() {
-    let scene = empty_advanced_scene();
+fn grand_attack_uses_each_turns_rules_before_builtin_rules_and_repeats_the_last() {
+    let mut scene = empty_advanced_scene();
     let cards = vec![
         command_card(0, Some(10), Some("q"), None),
         command_card(1, Some(10), Some("a"), None),
@@ -5483,7 +5811,7 @@ fn custom_grand_rule_takes_priority_before_builtin_rules() {
         grand_config(10, "buster", "damage"),
         grand_config_at(1, 20, "arts", "damage"),
     ];
-    let strategy = custom_strategy(GrandCardRuleConfig {
+    let project_strategy = custom_strategy(GrandCardRuleConfig {
         id: "custom_1".into(),
         name: "先打副手红卡".into(),
         slots: vec![
@@ -5492,18 +5820,46 @@ fn custom_grand_rule_takes_priority_before_builtin_rules() {
             custom_rule_slot(Some(10), "np", "any"),
         ],
     });
-
-    let picks = choose_advanced_auto_picks(
-        &scene,
-        &cards,
-        &nps,
-        &[Some(10), Some(20), Some(30)],
-        &[false, false, false],
-        &grands,
-        &strategy,
-    );
-
-    assert_eq!(pick_labels(&picks), vec!["C2", "C0", "NP0"]);
+    let second_turn = custom_strategy(GrandCardRuleConfig {
+        id: "custom_2".into(),
+        name: "先打主手宝具".into(),
+        slots: vec![
+            custom_rule_slot(Some(10), "np", "any"),
+            custom_rule_slot(Some(10), "command", "quick"),
+            custom_rule_slot(Some(20), "command", "buster"),
+        ],
+    });
+    scene.turns = vec![
+        crate::AdvancedBattleTurn {
+            id: "first".into(),
+            actions: vec![],
+            grand_card_strategy: None,
+        },
+        crate::AdvancedBattleTurn {
+            id: "second".into(),
+            actions: vec![],
+            grand_card_strategy: Some(second_turn),
+        },
+    ];
+    for (prepared_turn_count, expected) in [
+        (0, ["C2", "C0", "NP0"]),
+        (1, ["C2", "C0", "NP0"]),
+        (2, ["NP0", "C0", "C2"]),
+        (3, ["NP0", "C0", "C2"]),
+    ] {
+        let strategy =
+            grand_card_strategy_for_attack(&scene, prepared_turn_count, &project_strategy);
+        let picks = choose_advanced_auto_picks(
+            &scene,
+            &cards,
+            &nps,
+            &[Some(10), Some(20), Some(30)],
+            &[false, false, false],
+            &grands,
+            strategy,
+        );
+        assert_eq!(pick_labels(&picks), expected);
+    }
 }
 
 #[test]
@@ -5932,6 +6288,18 @@ fn run_config_round_trips_assassin_grand_class() {
     assert_eq!(cfg.grand_class, GrandClass::Assassin);
     let serialized = serde_json::to_value(&cfg).unwrap();
     assert_eq!(serialized["grandClass"], serde_json::json!("assassin"));
+}
+
+#[test]
+fn run_config_round_trips_archer_grand_class() {
+    let mut payload = minimal_run_config_json();
+    payload["grandClass"] = serde_json::json!("archer");
+
+    let cfg: RunConfig = serde_json::from_value(payload).unwrap();
+
+    assert_eq!(cfg.grand_class, GrandClass::Archer);
+    let serialized = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(serialized["grandClass"], serde_json::json!("archer"));
 }
 
 #[test]
@@ -6374,6 +6742,67 @@ fn support_level_filter_reports_first_mismatch_per_panel() {
         ),
         SupportLevelFilter::Fail("追加技能 2 ≥ 10（实际 -）".into())
     );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ApRecoverySearchStep {
+    Scan(ApRecoveryItem),
+    TapScrollbar(u32, u32),
+}
+
+fn trace_ap_recovery_search(
+    available: &[ApRecoveryItem],
+    matching_item: Option<ApRecoveryItem>,
+    screen_size: (u32, u32),
+) -> (ApRecoverySearchOutcome, Vec<ApRecoverySearchStep>) {
+    let mut steps = Vec::new();
+    let outcome = search_ap_recovery_pages(
+        &mut steps,
+        available,
+        |steps, items| {
+            Ok(items.into_iter().any(|item| {
+                steps.push(ApRecoverySearchStep::Scan(item.item));
+                Some(item.item) == matching_item
+            }))
+        },
+        |steps, point| {
+            let (x, y) = point.to_physical(screen_size.0, screen_size.1);
+            steps.push(ApRecoverySearchStep::TapScrollbar(x, y));
+            true
+        },
+    )
+    .unwrap();
+    (outcome, steps)
+}
+
+#[test]
+fn ap_recovery_taps_the_scaled_scrollbar_once_before_checking_the_bottom() {
+    use ApRecoveryItem::{Bronze, Gold};
+    use ApRecoverySearchStep::{Scan, TapScrollbar};
+
+    for (screen_size, (x, y)) in [
+        ((1920, 1080), (1520, 820)),
+        ((2560, 1440), (2026, 1093)),
+        ((1280, 720), (1013, 546)),
+    ] {
+        let (outcome, steps) = trace_ap_recovery_search(&[Gold, Bronze], Some(Bronze), screen_size);
+        assert_eq!(outcome, ApRecoverySearchOutcome::Handled);
+        assert_eq!(steps, [Scan(Gold), TapScrollbar(x, y), Scan(Bronze)]);
+    }
+}
+
+#[test]
+fn ap_recovery_skips_the_scrollbar_if_the_top_matches_or_the_bottom_has_no_candidates() {
+    use ApRecoveryItem::{Bronze, Gold};
+    use ApRecoverySearchStep::Scan;
+
+    let (outcome, steps) = trace_ap_recovery_search(&[Gold, Bronze], Some(Gold), (1920, 1080));
+    assert_eq!(outcome, ApRecoverySearchOutcome::Handled);
+    assert_eq!(steps, [Scan(Gold)]);
+
+    let (outcome, steps) = trace_ap_recovery_search(&[Gold], None, (1920, 1080));
+    assert_eq!(outcome, ApRecoverySearchOutcome::NoBottomCandidates);
+    assert_eq!(steps, [Scan(Gold)]);
 }
 
 #[test]
@@ -7037,6 +7466,58 @@ fn tick_scene_state_failed_first_read_executes_default_index_zero() {
 }
 
 #[test]
+fn initial_hud_read_waits_and_uses_the_second_wave_once_confirmed() {
+    let mut battle = BattleState::new();
+    let started_at = Instant::now();
+    assert_eq!(
+        battle.initial_hud_read_gate(true, None, started_at),
+        HudReadGate::Waiting { started_at }
+    );
+
+    let scene = Some((2, 2));
+    let next_poll = started_at + Duration::from_millis(300);
+    assert_eq!(
+        battle.initial_hud_read_gate(true, scene, next_poll),
+        HudReadGate::Ready
+    );
+    let tick = tick_scene_state(
+        battle.last_screen_scene,
+        battle.current_scene_index,
+        battle.executed_scene_index,
+        scene.map(|(current, _)| current),
+    );
+    assert_eq!(tick.current_scene_index, 1);
+    assert!(tick.needs_exec);
+
+    battle.last_screen_scene = tick.last_screen_scene;
+    assert_eq!(
+        battle.initial_hud_read_gate(true, None, next_poll),
+        HudReadGate::Ready
+    );
+}
+
+#[test]
+fn initial_hud_read_with_config_times_out_if_the_wave_is_still_unknown() {
+    let mut battle = BattleState::new();
+    let started_at = Instant::now();
+    battle.initial_hud_read_gate(true, None, started_at);
+
+    assert_eq!(
+        battle.initial_hud_read_gate(true, None, started_at + BATTLE_HUD_READ_TIMEOUT),
+        HudReadGate::TimedOut
+    );
+}
+
+#[test]
+fn initial_hud_read_does_not_wait_when_scene_is_not_required() {
+    let mut battle = BattleState::new();
+    assert_eq!(
+        battle.initial_hud_read_gate(false, None, Instant::now()),
+        HudReadGate::Ready
+    );
+}
+
+#[test]
 fn post_attack_hud_read_gate_continues_when_hud_read_succeeds() {
     let now = Instant::now();
     let gate = post_attack_hud_read_gate(
@@ -7045,43 +7526,42 @@ fn post_attack_hud_read_gate_continues_when_hud_read_succeeds() {
         Some((2, 3)),
         None,
         now,
-        POST_ATTACK_HUD_READ_TIMEOUT,
+        BATTLE_HUD_READ_TIMEOUT,
     );
 
-    assert_eq!(gate, PostAttackHudReadGate::Ready);
+    assert_eq!(gate, HudReadGate::Ready);
 }
 
 #[test]
 fn post_attack_hud_read_gate_waits_before_timeout() {
     let now = Instant::now();
-    let gate =
-        post_attack_hud_read_gate(false, true, None, None, now, POST_ATTACK_HUD_READ_TIMEOUT);
+    let gate = post_attack_hud_read_gate(false, true, None, None, now, BATTLE_HUD_READ_TIMEOUT);
 
-    assert_eq!(gate, PostAttackHudReadGate::Waiting { started_at: now });
+    assert_eq!(gate, HudReadGate::Waiting { started_at: now });
 }
 
 #[test]
 fn post_attack_hud_read_gate_times_out_to_legacy_progression() {
     let started_at = Instant::now();
-    let now = started_at + POST_ATTACK_HUD_READ_TIMEOUT + Duration::from_millis(1);
+    let now = started_at + BATTLE_HUD_READ_TIMEOUT + Duration::from_millis(1);
     let gate = post_attack_hud_read_gate(
         false,
         true,
         None,
         Some(started_at),
         now,
-        POST_ATTACK_HUD_READ_TIMEOUT,
+        BATTLE_HUD_READ_TIMEOUT,
     );
 
-    assert_eq!(gate, PostAttackHudReadGate::TimedOut);
+    assert_eq!(gate, HudReadGate::TimedOut);
 }
 
 #[test]
 fn post_attack_hud_read_gate_does_not_delay_advanced_mode() {
     let now = Instant::now();
-    let gate = post_attack_hud_read_gate(true, true, None, None, now, POST_ATTACK_HUD_READ_TIMEOUT);
+    let gate = post_attack_hud_read_gate(true, true, None, None, now, BATTLE_HUD_READ_TIMEOUT);
 
-    assert_eq!(gate, PostAttackHudReadGate::Ready);
+    assert_eq!(gate, HudReadGate::Ready);
 }
 
 #[test]
@@ -7902,4 +8382,69 @@ fn grand_exhaustion_debug_message_explains_mixed_and_unconfirmed_rows() {
         support_grand_section_probe_message(&grand_page_probe(&[0.33], &[None])),
         "冠位区域: 冠位行=0 普通行=0 未确认行=1 逐行=[#1 未确认=未知] 判定=尚未确认普通助战，继续查找"
     );
+}
+#[test]
+fn project_run_uses_saved_lineup_repeat_ap_and_stop_settings() {
+    let mut project =
+        crate::commands::projects::new_project("周回".into(), false, Default::default());
+    project.slots.swap(0, 2);
+    project.slots[1].servant_id = Some(9);
+    project.support_servant_id = Some(9);
+    project.slots[0].craft_essence_ids = vec![14, 15];
+    project.slots[0].craft_essence_mlb_required = false;
+    project.repeat_mode = Some(crate::ProjectRepeatMode::Count);
+    project.repeat_count = Some(12);
+    project.ap_recovery_items = vec![ApRecoveryItem::Gold, ApRecoveryItem::Rainbow];
+    project.ap_recovery_limits.gold = Some(3);
+    project.ap_recovery_limits.rainbow = Some(0);
+    project.recognition_settings = Some(crate::ProjectRecognitionSettings {
+        stop_on_five_star_ce_drop: Some(true),
+        five_star_ce_drop_target_count: Some(2),
+        ..Default::default()
+    });
+
+    let run = RunConfig::from_project(&project);
+    assert_eq!(run.support_slot_index, Some(0));
+    assert_eq!(run.support_servant_id, Some(9));
+    assert_eq!(
+        run.support_member_id.as_deref(),
+        Some(project.slots[0].id.as_str())
+    );
+    assert_eq!(run.support_craft_essence_ids, vec![14, 15]);
+    assert!(!run.support_craft_essence_mlb_required);
+    assert_eq!(run.servant_selections.len(), 1);
+    assert_eq!(
+        run.servant_selections[0].member_id.as_deref(),
+        Some(project.slots[1].id.as_str())
+    );
+    assert!(!run.repeat_mission);
+    assert_eq!(run.max_mission_runs, Some(12));
+    assert_eq!(run.ap_recovery_items, project.ap_recovery_items);
+    assert_eq!(run.ap_recovery_limits.gold, Some(3));
+    assert_eq!(run.ap_recovery_limits.rainbow, None);
+    assert!(run.stop_on_five_star_ce_drop);
+    assert_eq!(run.five_star_ce_drop_target_count, 2);
+}
+
+#[test]
+fn project_run_respects_repeat_modes_and_legacy_repeat_flag() {
+    use crate::ProjectRepeatMode::{Count, Infinite, Single};
+
+    let mut project =
+        crate::commands::projects::new_project("编队".into(), false, Default::default());
+    for (mode, count, legacy_repeat, expected_repeat) in [
+        (Some(Single), Some(12), true, false),
+        (Some(Infinite), Some(12), false, true),
+        (Some(Count), Some(0), true, false),
+        (None, None, true, true),
+        (None, None, false, false),
+    ] {
+        project.repeat_mode = mode;
+        project.repeat_count = count;
+        project.repeat_mission = legacy_repeat;
+        let normalized = crate::commands::projects::normalize_project(project.clone());
+        let run = RunConfig::from_project(&normalized);
+        assert_eq!(run.repeat_mission, expected_repeat);
+        assert_eq!(run.max_mission_runs, None);
+    }
 }

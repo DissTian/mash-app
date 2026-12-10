@@ -12,8 +12,9 @@ pub(crate) use servants::*;
 mod portraits;
 pub(crate) use portraits::*;
 
+pub(crate) mod autofill;
 mod data;
-pub(crate) use data::{initialize_catalogs, invalidate_catalogs};
+pub(crate) use data::{catalog_generation, initialize_catalogs, invalidate_catalogs};
 
 mod summaries;
 
@@ -35,6 +36,9 @@ pub(crate) use command_spells::*;
 mod attack_cards;
 pub(crate) use attack_cards::*;
 
+mod command_codes;
+pub(crate) use command_codes::*;
+
 mod mystic_codes;
 pub(crate) use mystic_codes::*;
 
@@ -43,8 +47,8 @@ pub(crate) use metadata::*;
 
 #[tauri::command]
 pub(crate) fn get_template_asset_path(
-    app: tauri::AppHandle,
-    server_state: tauri::State<'_, Mutex<Server>>,
+    app: crate::ProfileApp,
+    server_state: crate::ProfileState<Mutex<Server>>,
     template_key: String,
 ) -> Result<Option<String>, String> {
     let key = template_key.replace('\\', "/");
