@@ -178,6 +178,15 @@ const MAIN_ACTION_STRIP: NormRect = NormRect {
     w: 0.235,
     h: 0.12,
 };
+// `未发现符合条件的从者（经验值）。请变更种类、稀有度之后再度尝试。` — the
+// message the game shows instead of selecting materials when the account has no
+// EXP material left. It sits on top of the recommend dialog.
+const RECOMMEND_EMPTY_STRIP: NormRect = NormRect {
+    x: 0.24,
+    y: 0.375,
+    w: 0.60,
+    h: 0.06,
+};
 const RECOMMEND_TOGGLE_STRIP: NormRect = NormRect {
     x: 0.42,
     y: 0.555,
@@ -258,6 +267,8 @@ const RECOMMEND_BUTTON: Point = Point::new(0.851, 0.233);
 const RECOMMEND_AUTO_SWITCH: Point = Point::new(0.625, 0.608);
 const RECOMMEND_EXECUTE: Point = Point::new(0.655, 0.876);
 const RECOMMEND_CLOSE: Point = Point::new(0.343, 0.876);
+// The single 关闭 button of the `未发现符合条件的从者（经验值）` message.
+const RECOMMEND_EMPTY_CLOSE: Point = Point::new(0.50, 0.79);
 // Bottom-right 强化 button center (spans x 0.80-0.99, y 0.87-0.97);
 // the old 0.833/0.833 point sat above the button and could hit the
 // material/QP area instead.
@@ -1319,6 +1330,9 @@ impl ServantEnhancementRunner {
                 }
                 Screen::Recommend => {
                     unknown = 0;
+                    if recommends_no_material(&text) {
+                        return self.stop_after_material_exhausted();
+                    }
                     self.ensure_recommend_dialog_and_execute()?;
                 }
                 Screen::EnhanceConfirm => {
@@ -1488,6 +1502,53 @@ impl ServantEnhancementRunner {
         self.tap(RECOMMEND_EXECUTE, "执行推荐选择")?;
         self.settle(1200);
         Ok(())
+    }
+
+    /// The game reported that no matching EXP material exists. Close the
+    /// message, close the recommend dialog, walk back to the home screen
+    /// (返回强化菜单 → 关闭) and stop the queue there.
+    fn stop_after_material_exhausted(&mut self) -> Result<EntryOutcome, String> {
+        self.emit(
+            SCREEN_RECOMMEND,
+            "推荐选择没有可用的经验值素材，关闭提示与推荐选择，返回主页后停止从者强化队列",
+            LogLevel::Warn,
+        );
+        for attempt in 0..3 {
+            self.tap(RECOMMEND_EMPTY_CLOSE, "关闭素材不足提示")?;
+            self.settle(700);
+            let (screen, ocr) = self.detect()?;
+            if screen != Screen::Recommend
+                || !recommends_no_material(&normalize_text(&ocr.full_text))
+            {
+                break;
+            }
+            if attempt == 2 {
+                self.emit(
+                    SCREEN_RECOMMEND,
+                    "素材不足提示未能关闭，继续关闭推荐选择",
+                    LogLevel::Warn,
+                );
+            }
+        }
+        for _ in 0..4 {
+            let (screen, _) = self.detect()?;
+            if screen != Screen::Recommend {
+                break;
+            }
+            self.tap(RECOMMEND_CLOSE, "关闭推荐素材选择")?;
+            self.settle(800);
+        }
+        // The queue is about to stop, so leave the game where a finished run
+        // leaves it: 返回强化菜单 → 关闭强化菜单 → 关闭菜单 (home screen).
+        if let Err(error) = self.return_to_home() {
+            self.emit(
+                SCREEN_MAIN,
+                &format!("返回主页失败: {error}"),
+                LogLevel::Warn,
+            );
+        }
+        self.cancel.store(true, Ordering::Relaxed);
+        Ok(EntryOutcome::Cancelled)
     }
 
     fn button_is_bright(&mut self) -> Result<bool, String> {
@@ -2087,7 +2148,7 @@ impl ServantEnhancementRunner {
     fn fast_text(&mut self, screen: Screen) -> Result<String, String> {
         let regions: &[NormRect] = match screen {
             Screen::Main => &[MAIN_NAME_STRIP, MAIN_ACTION_STRIP],
-            Screen::Recommend => &[RECOMMEND_TOGGLE_STRIP],
+            Screen::Recommend => &[RECOMMEND_TOGGLE_STRIP, RECOMMEND_EMPTY_STRIP],
             Screen::Ascension | Screen::Grail => {
                 &[ENHANCEMENT_MESSAGE_STRIP, ENHANCEMENT_HEADER_STRIP]
             }
@@ -2644,6 +2705,12 @@ pub(super) fn filter_class_point(class_name: &str) -> Option<Point> {
         "兽" | "beast" => FILTER_CLASS_BEAST,
         _ => return None,
     })
+}
+
+/// The recommend dialog answered 执行 with `未发现符合条件的从者（经验值）`:
+/// the account has no EXP material left for this servant.
+pub(super) fn recommends_no_material(text: &str) -> bool {
+    text.contains("未发现符合条件的") || text.contains("请变更种类")
 }
 
 pub(super) fn classify_screen(text: &str) -> Screen {

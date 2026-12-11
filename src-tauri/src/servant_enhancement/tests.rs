@@ -1,7 +1,8 @@
 use super::runner::{
     classify_screen, current_level_from_result, decide_main_action, enhance_progress,
     filter_class_point, grail_wait_done, main_shows_empty_selection, parse_bare_level,
-    read_level_from_ocr, resolve_current_level_reads, resolve_level_reuse, wait_outcome,
+    read_level_from_ocr, recommends_no_material, resolve_current_level_reads,
+    resolve_level_reuse, wait_outcome,
     CurrentLevelRead, EnhanceProgress, EntryOutcome, LevelResolution, MainAction, Screen,
     SelectionFailure, SelectionOutcome, SelectionProgress, WaitFailure,
     SERVANT_FACE_MATCH_CROP, TWO_EXP_FACE_MATCH_CROP,
@@ -140,6 +141,20 @@ fn unverifiable_result_skips_only_the_current_servant() {
         wait_outcome(WaitFailure::Fatal("等级识别命令失败".into())),
         Err("等级识别命令失败".into())
     );
+}
+
+#[test]
+fn recommend_empty_message_is_recognised_from_the_ocr_strip() {
+    // Exactly what the game shows instead of selecting materials when no EXP
+    // material is left; the runner closes the message and stops the queue.
+    assert!(recommends_no_material(
+        "未发现符合条件的从者（经验值）。请变更种类、稀有度之后再度尝试。"
+    ));
+    // A partially read line still identifies the message.
+    assert!(recommends_no_material("请变更种类、稀有度之后再度尝试。"));
+    assert!(!recommends_no_material("自动配置关"));
+    assert!(!recommends_no_material("推荐素材选择"));
+    assert!(!recommends_no_material(""));
 }
 
 #[test]
