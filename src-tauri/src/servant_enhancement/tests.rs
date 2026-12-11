@@ -1,8 +1,8 @@
 use super::runner::{
     classify_screen, current_level_from_result, decide_main_action, enhance_progress,
     filter_class_point, grail_wait_done, main_shows_empty_selection, parse_bare_level,
-    read_level_from_ocr, recommends_no_material, resolve_current_level_reads,
-    resolve_level_reuse, wait_outcome,
+    level_reached_cap, read_level_from_ocr, recommends_no_material,
+    resolve_current_level_reads, resolve_level_reuse, wait_outcome,
     CurrentLevelRead, EnhanceProgress, EntryOutcome, LevelResolution, MainAction, Screen,
     SelectionFailure, SelectionOutcome, SelectionProgress, WaitFailure,
     SERVANT_FACE_MATCH_CROP, TWO_EXP_FACE_MATCH_CROP,
@@ -29,6 +29,7 @@ fn current_level_result_requires_found_value_inside_bounds() {
     let result = |found, current, text: &str, fail_reason| EnhancementCurrentLevelResult {
         found,
         current,
+        max: None,
         text: text.into(),
         fail_reason,
     };
@@ -40,6 +41,27 @@ fn current_level_result_requires_found_value_inside_bounds() {
     for level in [0, 151] {
         assert!(current_level_from_result(result(true, Some(level), "", None)).is_err());
     }
+}
+
+#[test]
+fn flow_stage_values_round_trip_for_the_debug_panel() {
+    for (stage, name) in [
+        (ServantEnhancementFlowStage::Full, "full"),
+        (ServantEnhancementFlowStage::SelectServant, "selectServant"),
+        (ServantEnhancementFlowStage::EnhanceToCap, "enhanceToCap"),
+        (ServantEnhancementFlowStage::AscensionOrGrail, "ascensionOrGrail"),
+    ] {
+        assert_eq!(serde_json::to_value(stage).unwrap(), serde_json::json!(name));
+        assert_eq!(
+            serde_json::from_value::<ServantEnhancementFlowStage>(serde_json::json!(name)).unwrap(),
+            stage
+        );
+        assert!(!stage.label().is_empty());
+    }
+    assert_eq!(
+        ServantEnhancementFlowStage::default(),
+        ServantEnhancementFlowStage::Full
+    );
 }
 
 #[test]
@@ -72,41 +94,54 @@ fn enhancement_wait_reports_progress_changes_and_a_stall() {
     const LIMIT: u64 = 20_000;
     // A changed level finishes the wait and refreshes the recorded level.
     assert_eq!(
-        enhance_progress(114, &CurrentLevelRead::Confirmed(115), 0, LIMIT, false, 0),
+        enhance_progress(114, &CurrentLevelRead::Confirmed(115), 0, LIMIT, 0, false),
         EnhanceProgress::Advanced(115)
     );
-    // The pre-enhancement level is still on screen: keep waiting until the
-    // stall limit instead of hanging until the animation timeout.
+    // Nothing changed yet: keep waiting inside the settle window.
     assert_eq!(
-        enhance_progress(114, &CurrentLevelRead::Confirmed(114), 0, LIMIT, false, 0),
-        EnhanceProgress::Waiting
-    );
-    // One batch of EXP cards can move only the EXP bar. Once the game is back
-    // on the main page with the old level, the enhancement counts as finished
-    // so the caller can enhance again instead of waiting for a level change.
-    assert_eq!(
-        enhance_progress(114, &CurrentLevelRead::Confirmed(114), 0, LIMIT, true, 1_000),
+        enhance_progress(114, &CurrentLevelRead::Confirmed(114), 0, LIMIT, 0, false),
         EnhanceProgress::Waiting
     );
     assert_eq!(
-        enhance_progress(114, &CurrentLevelRead::Confirmed(114), 0, LIMIT, true, 5_000),
+        enhance_progress(114, &CurrentLevelRead::Confirmed(114), 1_000, LIMIT, 1_000, false),
+        EnhanceProgress::Waiting
+    );
+    // One batch of EXP cards can move only the EXP bar. Once the game has shown
+    // the dialog/animation/result and is back on the old level, the attempt is
+    // finished immediately; without that evidence the settle window decides.
+    assert_eq!(
+        enhance_progress(114, &CurrentLevelRead::Confirmed(114), 0, LIMIT, 500, true),
+        EnhanceProgress::Waiting
+    );
+    assert_eq!(
+        enhance_progress(114, &CurrentLevelRead::Confirmed(114), 0, LIMIT, 1_000, true),
         EnhanceProgress::FinishedWithoutChange
     );
-    // Without leaving the main page the same state is a stuck wait.
+    // Without that evidence the longer window guards the "wait started after
+    // the game already returned" case.
     assert_eq!(
-        enhance_progress(114, &CurrentLevelRead::Confirmed(114), LIMIT, LIMIT, false, 5_000),
+        enhance_progress(114, &CurrentLevelRead::Confirmed(114), 0, LIMIT, 1_000, false),
+        EnhanceProgress::Waiting
+    );
+    assert_eq!(
+        enhance_progress(114, &CurrentLevelRead::Confirmed(114), 0, LIMIT, 5_000, false),
+        EnhanceProgress::FinishedWithoutChange
+    );
+    // The outer stall bound still reports an unverifiable result when the level
+    // never settles into that window.
+    assert_eq!(
+        enhance_progress(114, &CurrentLevelRead::Confirmed(114), LIMIT, LIMIT, 0, false),
         EnhanceProgress::Unverifiable("强化结果无法确认：主界面等级仍为 Lv.114".into())
     );
-    // Unreadable but not yet stalled: a reuse keeps the loop going and the
-    // next iteration reads the live frame again.
+    // An unreadable level is reused, so it keeps waiting until the stall bound.
     assert_eq!(
         enhance_progress(
             114,
             &CurrentLevelRead::Unknown("slash_not_found".into()),
             5_000,
             LIMIT,
-            false,
-            5_000
+            0,
+            true
         ),
         EnhanceProgress::Waiting
     );
@@ -116,13 +151,13 @@ fn enhancement_wait_reports_progress_changes_and_a_stall() {
             &CurrentLevelRead::Unknown("slash_not_found".into()),
             LIMIT,
             LIMIT,
-            false,
-            0
+            0,
+            false
         ),
         EnhanceProgress::Unverifiable("强化结果无法确认：slash_not_found".into())
     );
     assert_eq!(
-        enhance_progress(114, &CurrentLevelRead::Cancelled, LIMIT, LIMIT, false, 0),
+        enhance_progress(114, &CurrentLevelRead::Cancelled, LIMIT, LIMIT, 0, false),
         EnhanceProgress::Cancelled
     );
 }
@@ -141,6 +176,20 @@ fn unverifiable_result_skips_only_the_current_servant() {
         wait_outcome(WaitFailure::Fatal("等级识别命令失败".into())),
         Err("等级识别命令失败".into())
     );
+}
+
+#[test]
+fn grail_and_ascension_need_the_servant_to_reach_its_current_cap() {
+    // 118/120: still room to enhance, so the dim button must not route to the
+    // grail (that is the reported regression).
+    assert!(!level_reached_cap(118, Some(120)));
+    // At the displayed cap the route is allowed.
+    assert!(level_reached_cap(116, Some(116)));
+    assert!(level_reached_cap(120, Some(120)));
+    // A stale reading above the cap still counts as capped.
+    assert!(level_reached_cap(121, Some(120)));
+    // Unknown cap keeps the previous text-driven behaviour.
+    assert!(level_reached_cap(118, None));
 }
 
 #[test]
@@ -401,6 +450,9 @@ fn cn_screens_are_classified_from_ocr_text() {
     assert_eq!(classify_screen("请选择想要强化的从者 持有从者 378/1000 等级顺序"), Screen::Select);
     assert_eq!(classify_screen("强化用素材 请选择想在强化时使用的卡牌"), Screen::Main);
     assert_eq!(classify_screen("从者技能强化 概念礼装强化&进化"), Screen::EnhanceMenu);
+    // The strengthen submenu can rest at the bottom; the upper entries are
+    // off-screen then, so the lower ones must identify it too.
+    assert_eq!(classify_screen("圣杯转临 灵衣开放 职阶星图分值"), Screen::EnhanceMenu);
     assert_eq!(classify_screen("个人空间 召唤 商店 强化"), Screen::HomeOpen);
     assert_eq!(classify_screen("通知 活动报酬 菜单"), Screen::HomeClosed);
     assert_eq!(classify_screen("无法识别的画面"), Screen::Unknown);

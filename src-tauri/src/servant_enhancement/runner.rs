@@ -352,6 +352,10 @@ const ENHANCE_RESULT_STALL_TIMEOUT: Duration = Duration::from_secs(45);
 /// One enhancement can consume the selected EXP cards and only move the EXP
 /// bar, so this is a normal outcome that must lead to another enhancement.
 const ENHANCE_NO_CHANGE_SETTLE: Duration = Duration::from_secs(5);
+/// Shorter settle once the wait already saw the dialog/animation/result: the
+/// game is demonstrably back on the main page, so one second guards against a
+/// single misclassified transition frame without keeping the runner there.
+const ENHANCE_RETURN_SETTLE: Duration = Duration::from_secs(1);
 /// Consecutive no-level-change enhancements before the servant is skipped. The
 /// EXP bar is not read, so the count only has to be large enough for the cards
 /// on hand to cover one level.
@@ -400,6 +404,9 @@ impl Screen {
 pub(super) enum EntryOutcome {
     Completed,
     Skipped(String),
+    /// A debug flow-test stage reached its boundary; the queue stops without
+    /// touching the entry list.
+    FlowFinished(String),
     Cancelled,
 }
 
@@ -408,6 +415,19 @@ pub(super) enum CurrentLevelRead {
     Confirmed(u32),
     Unknown(String),
     Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CurrentLevelReading {
+    pub current: u32,
+    /// Level cap displayed right of the slash (`118/120`) when readable.
+    pub max: Option<u32>,
+}
+
+/// A grail/ascension is only worth checking once the servant actually reached
+/// its current cap. An unknown cap keeps the previous text-driven behaviour.
+pub(super) fn level_reached_cap(current: u32, max: Option<u32>) -> bool {
+    max.map_or(true, |max| current >= max)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -452,23 +472,35 @@ pub(super) enum EnhanceProgress {
 
 /// What one observation of the main screen says about the pending enhancement.
 ///
-/// `left_main` records that the wait already saw the confirmation dialog or the
-/// animation, and `unchanged_ms` is how long the main page has shown the old
-/// level since then.
+/// `unchanged_ms` is how long the main page has shown the old level since the
+/// wait last saw another screen. A batch of EXP cards can move only the EXP
+/// bar, and the game can also return to the main page before this wait starts,
+/// so the elapsed time alone decides when the enhancement counts as finished
+/// without levelling up — waiting for a level change that this batch cannot
+/// produce is what left the runner tapping the bottom of the screen.
 pub(super) fn enhance_progress(
     before_level: u32,
     read: &CurrentLevelRead,
     stalled_ms: u64,
     stall_limit_ms: u64,
-    left_main: bool,
     unchanged_ms: u64,
+    saw_other_screen: bool,
 ) -> EnhanceProgress {
     match read {
         CurrentLevelRead::Confirmed(current) if *current != before_level => {
             EnhanceProgress::Advanced(*current)
         }
         CurrentLevelRead::Confirmed(current) => {
-            if left_main && unchanged_ms >= ENHANCE_NO_CHANGE_SETTLE.as_millis() as u64 {
+            // Back on the main page after seeing the dialog/animation/result:
+            // the enhancement is over. Without that evidence (fast game that
+            // returned before the wait started) the longer settle window
+            // decides instead.
+            let settle_ms = if saw_other_screen {
+                ENHANCE_RETURN_SETTLE.as_millis() as u64
+            } else {
+                ENHANCE_NO_CHANGE_SETTLE.as_millis() as u64
+            };
+            if unchanged_ms >= settle_ms {
                 EnhanceProgress::FinishedWithoutChange
             } else if stalled_ms >= stall_limit_ms {
                 EnhanceProgress::Unverifiable(format!(
@@ -687,6 +719,11 @@ pub struct ServantEnhancementRunner {
     screen_w: u32,
     screen_h: u32,
     targets: Vec<ServantEnhancementTarget>,
+    /// Debug flow-test boundary; `Full` keeps the normal queue behaviour.
+    flow_stage: ServantEnhancementFlowStage,
+    /// True for debug flow-test runs: the queue entries are never modified
+    /// (reaching the target stops with a message instead of completing).
+    flow_test: bool,
     template_size: (u32, u32),
     last_level_emit: Option<(String, u32)>,
     last_level_failure_emit: Option<String>,
@@ -695,6 +732,13 @@ pub struct ServantEnhancementRunner {
     /// reads the live frame again.
     last_confirmed_level: Option<(String, u32)>,
     last_reuse_emit: Option<String>,
+    /// Cap agreed by the last fresh two-frame reading.
+    last_read_max: Option<u32>,
+    /// Cap confirmed for the current entry; grail/ascension need `level >= cap`.
+    entry_max_level: Option<u32>,
+    /// Times the grail page was left because its button was dim without a
+    /// readable reason; bounded so a broken return cannot loop forever.
+    grail_returns: u32,
     /// Consecutive enhancements that finished without raising the level; reset
     /// as soon as a level change is observed.
     no_change_enhances: u32,
@@ -714,6 +758,8 @@ impl ServantEnhancementRunner {
         cancel: Arc<AtomicBool>,
         screen_size: (u32, u32),
         targets: Vec<ServantEnhancementTarget>,
+        flow_stage: ServantEnhancementFlowStage,
+        flow_test: bool,
         sidecar_cache: Option<Arc<Mutex<Option<SidecarClient>>>>,
     ) -> Self {
         let touch = touch::build(&adb, &sidecar, &app, screen_size);
@@ -733,11 +779,16 @@ impl ServantEnhancementRunner {
             screen_w: screen_size.0,
             screen_h: screen_size.1,
             targets,
+            flow_stage,
+            flow_test,
             template_size,
             last_level_emit: None,
             last_level_failure_emit: None,
             last_confirmed_level: None,
             last_reuse_emit: None,
+            last_read_max: None,
+            entry_max_level: None,
+            grail_returns: 0,
             no_change_enhances: 0,
             known_screen: None,
         }
@@ -745,8 +796,25 @@ impl ServantEnhancementRunner {
 
     pub fn run(mut self) {
         self.transition(ServantEnhancementLifecycleEvent::WorkerStarted);
-        self.emit("", "从者强化队列已启动", LogLevel::Info);
+        if self.flow_stage == ServantEnhancementFlowStage::Full {
+            self.emit("", "从者强化队列已启动", LogLevel::Info);
+        } else {
+            self.emit(
+                "",
+                &format!(
+                    "流程测试已启动：{}（单从者，阶段结束停在当前画面）",
+                    self.flow_stage.label()
+                ),
+                LogLevel::Info,
+            );
+        }
         self.trace_begin("启动队列", "misc");
+        if self.flow_stage != ServantEnhancementFlowStage::Full {
+            self.trace_begin(
+                &format!("流程测试阶段：{}", self.flow_stage.label()),
+                "misc",
+            );
+        }
 
         for index in 0..self.targets.len() {
             if self.is_cancelled() {
@@ -758,6 +826,11 @@ impl ServantEnhancementRunner {
                 Ok(EntryOutcome::Cancelled) => {
                     self.transition(ServantEnhancementLifecycleEvent::StopRequested);
                     self.emit("", "已停止从者强化队列", LogLevel::Info);
+                    return;
+                }
+                Ok(EntryOutcome::FlowFinished(reason)) => {
+                    self.transition(ServantEnhancementLifecycleEvent::Finished);
+                    self.emit("", &format!("流程测试完成：{reason}"), LogLevel::Info);
                     return;
                 }
                 Ok(_) => {}
@@ -840,6 +913,9 @@ impl ServantEnhancementRunner {
         // should the warning that announced it.
         self.last_confirmed_level = None;
         self.last_reuse_emit = None;
+        self.last_read_max = None;
+        self.entry_max_level = None;
+        self.grail_returns = 0;
         self.no_change_enhances = 0;
         self.set_current_entry(&target.entry_id, Some(&target.name_cn));
         self.update_entry(&target.entry_id, |entry| {
@@ -868,6 +944,13 @@ impl ServantEnhancementRunner {
         match &outcome {
             EntryOutcome::Completed => self.complete_entry(&target),
             EntryOutcome::Skipped(reason) => self.skip_entry(&target, reason.clone()),
+            EntryOutcome::FlowFinished(reason) => {
+                self.update_entry(&target.entry_id, |entry| {
+                    entry.status = EntryStatus::Pending;
+                    entry.message = reason.clone();
+                });
+                self.set_current_entry("", None);
+            }
             EntryOutcome::Cancelled => {
                 self.update_entry(&target.entry_id, |entry| {
                     entry.status = EntryStatus::Pending;
@@ -1229,6 +1312,9 @@ impl ServantEnhancementRunner {
             match screen {
                 Screen::Main => {
                     unknown = 0;
+                    // Back on the servant page: any previous grail detour is
+                    // finished, so its retry budget starts over.
+                    self.grail_returns = 0;
                     if main_shows_empty_selection(&text) {
                         self.navigate(SERVANT_SELECT_PLUS, "选择从者")?;
                         continue;
@@ -1258,17 +1344,65 @@ impl ServantEnhancementRunner {
                     };
                     level_retries = 0;
                     self.note_level(target, current);
-                    if current >= target.target_level {
+                    // The displayed cap is the reliable "maxed out" signal; when
+                    // it is unreadable fall back to the page's route text.
+                    let cap_reached = match self.entry_max_level {
+                        Some(max) => current >= max,
+                        None => {
+                            text.contains("前往圣杯转临")
+                                || text.contains("前往灵基再临")
+                        }
+                    };
+                    match self.flow_stage {
+                        ServantEnhancementFlowStage::SelectServant => {
+                            return Ok(EntryOutcome::FlowFinished(format!(
+                                "已选择从者 {}（Lv.{current}）",
+                                target.name_cn
+                            )));
+                        }
+                        ServantEnhancementFlowStage::EnhanceToCap if cap_reached => {
+                            return Ok(EntryOutcome::FlowFinished(format!(
+                                "{} 已强化到当前上限 Lv.{current}",
+                                target.name_cn
+                            )));
+                        }
+                        ServantEnhancementFlowStage::AscensionOrGrail if !cap_reached => {
+                            return Ok(EntryOutcome::FlowFinished(format!(
+                                "{} 当前 Lv.{current} 未到上限，无需灵基再临/圣杯降临",
+                                target.name_cn
+                            )));
+                        }
+                        _ => {}
+                    }
+                    if self.flow_stage == ServantEnhancementFlowStage::Full
+                        && current >= target.target_level
+                    {
+                        if self.flow_test {
+                            return Ok(EntryOutcome::FlowFinished(format!(
+                                "{} 已达到目标 Lv.{}",
+                                target.name_cn, target.target_level
+                            )));
+                        }
                         return Ok(EntryOutcome::Completed);
                     }
                     let bright = self.button_is_bright()?;
+                    // Grail/ascension only make sense at the servant's current
+                    // cap; a dim button below the cap just means no material is
+                    // selected yet (the page can still show the route text).
+                    let at_cap = level_reached_cap(current, self.entry_max_level);
+                    // Flow stages own their stop conditions above, so the
+                    // decision must never report Complete for them.
+                    let decision_target = match self.flow_stage {
+                        ServantEnhancementFlowStage::Full => target.target_level,
+                        _ => 150,
+                    };
                     match decide_main_action(
                         current,
-                        target.target_level,
+                        decision_target,
                         bright,
                         recommendation_attempted,
-                        text.contains("前往圣杯转临"),
-                        text.contains("前往灵基再临"),
+                        at_cap && text.contains("前往圣杯转临"),
+                        at_cap && text.contains("前往灵基再临"),
                     ) {
                         MainAction::Complete => return Ok(EntryOutcome::Completed),
                         MainAction::Enhance => {
@@ -1289,6 +1423,12 @@ impl ServantEnhancementRunner {
                             if let Some(reason) = self.handle_grail(target)? {
                                 return Ok(EntryOutcome::Skipped(reason));
                             }
+                            if self.flow_stage == ServantEnhancementFlowStage::AscensionOrGrail {
+                                return Ok(EntryOutcome::FlowFinished(format!(
+                                    "圣杯降临流程结束：{}",
+                                    target.name_cn
+                                )));
+                            }
                             recommendation_attempted = false;
                         }
                         MainAction::Ascension => {
@@ -1300,6 +1440,12 @@ impl ServantEnhancementRunner {
                             self.navigate(ASCENSION_ENTRY, "前往灵基再临")?;
                             if let Some(reason) = self.handle_ascension(target)? {
                                 return Ok(EntryOutcome::Skipped(reason));
+                            }
+                            if self.flow_stage == ServantEnhancementFlowStage::AscensionOrGrail {
+                                return Ok(EntryOutcome::FlowFinished(format!(
+                                    "灵基再临流程结束：{}",
+                                    target.name_cn
+                                )));
                             }
                             recommendation_attempted = false;
                         }
@@ -1431,15 +1577,49 @@ impl ServantEnhancementRunner {
             // That is "not ready yet", not a material shortage; go back and
             // keep levelling.
             if text.contains("尚未达到圣杯转临所需的等级") {
+                self.grail_returns += 1;
+                if self.grail_returns > 4 {
+                    self.emit(
+                        SCREEN_GRAIL,
+                        &format!("{} 圣杯转临后未能返回强化界面", target.name_cn),
+                        LogLevel::Warn,
+                    );
+                    return Ok(Some("圣杯转临后未能返回强化界面".into()));
+                }
                 self.navigate(GRAIL_BACK_TO_SERVANT, "返回强化从者")?;
                 return Ok(None);
             }
+            if text.contains("所需道具不足") {
+                self.emit(
+                    SCREEN_GRAIL,
+                    &format!("{} 圣杯转临所需道具不足", target.name_cn),
+                    LogLevel::Info,
+                );
+                return Ok(Some("圣杯转临所需道具不足".into()));
+            }
+            // The reason was not readable. Returning to the servant screen lets
+            // the main page decide again (enhance when below the cap) instead of
+            // skipping a servant that could still be levelled; the count keeps
+            // a broken return from looping forever.
+            self.grail_returns += 1;
+            if self.grail_returns > 2 {
+                self.emit(
+                    SCREEN_GRAIL,
+                    &format!("{} 圣杯转临按钮未亮", target.name_cn),
+                    LogLevel::Info,
+                );
+                return Ok(Some("圣杯转临按钮未亮".into()));
+            }
             self.emit(
                 SCREEN_GRAIL,
-                &format!("{} 圣杯转临按钮未亮", target.name_cn),
-                LogLevel::Info,
+                &format!(
+                    "{} 圣杯转临按钮未亮且原因未识别，返回从者强化主界面重试",
+                    target.name_cn
+                ),
+                LogLevel::Warn,
             );
-            return Ok(Some("圣杯转临按钮未亮".into()));
+            self.navigate(GRAIL_BACK_TO_SERVANT, "返回强化从者")?;
+            return Ok(None);
         }
         self.emit(
             SCREEN_GRAIL,
@@ -1563,7 +1743,7 @@ impl ServantEnhancementRunner {
         Ok(read?.mean_luma >= 150.0)
     }
 
-    fn read_current_level_once(&mut self) -> Result<u32, String> {
+    fn read_current_level_once(&mut self) -> Result<CurrentLevelReading, String> {
         let timer = self.trace_timer();
         let read = self
             .sidecar()
@@ -1576,7 +1756,10 @@ impl ServantEnhancementRunner {
                 timer.elapsed().as_secs_f64() * 1000.0,
             );
         }
-        current_level_from_result(read?)
+        let result = read?;
+        let max = result.max.filter(|value| (1..=150).contains(value));
+        let current = current_level_from_result(result)?;
+        Ok(CurrentLevelReading { current, max })
     }
 
     fn read_level(&mut self) -> CurrentLevelRead {
@@ -1599,7 +1782,12 @@ impl ServantEnhancementRunner {
         if self.is_cancelled() {
             return CurrentLevelRead::Cancelled;
         }
-        match resolve_current_level_reads(first, second) {
+        self.last_read_max = match (&first, &second) {
+            (Ok(first), Ok(second)) if first.max.is_some() && first.max == second.max => first.max,
+            _ => None,
+        };
+        match resolve_current_level_reads(first.map(|read| read.current), second.map(|read| read.current))
+        {
             Ok(current) => CurrentLevelRead::Confirmed(current),
             Err(reason) => CurrentLevelRead::Unknown(reason),
         }
@@ -1619,6 +1807,7 @@ impl ServantEnhancementRunner {
             LevelResolution::Confirmed(level) => {
                 self.last_level_failure_emit = None;
                 self.last_reuse_emit = None;
+                self.entry_max_level = self.last_read_max;
                 CurrentLevelRead::Confirmed(level)
             }
             LevelResolution::Reused { level, reason } => {
@@ -1693,9 +1882,10 @@ impl ServantEnhancementRunner {
             return;
         }
         self.last_level_emit = Some(key);
+        let max_level = self.entry_max_level;
         self.update_entry(&target.entry_id, |entry| {
             entry.current_level = Some(current);
-            entry.max_level = None;
+            entry.max_level = max_level;
         });
         self.emit(
             SCREEN_MAIN,
@@ -1724,11 +1914,8 @@ impl ServantEnhancementRunner {
         let mut stalled_since: Option<Instant> = None;
         let mut stall_reason: Option<String> = None;
         let mut last_screen: Option<Screen> = None;
-        // Set once the wait has seen anything other than the main page after
-        // the tap: a confirmation dialog or the enhancement animation proves
-        // the game started the action.
-        let mut left_main = false;
         let mut unchanged_since: Option<Instant> = None;
+        let mut saw_other_screen = false;
         let mut finished_without_change = false;
         let screen = self
             .wait_for_animation("强化动画", |runner, screen, _ocr| {
@@ -1759,8 +1946,8 @@ impl ServantEnhancementRunner {
                             &read,
                             stalled_ms,
                             stall_limit_ms,
-                            left_main,
                             unchanged_ms,
+                            saw_other_screen,
                         ) {
                             EnhanceProgress::Advanced(current) => {
                                 stalled_since = None;
@@ -1786,7 +1973,7 @@ impl ServantEnhancementRunner {
                         }
                     }
                     _ => {
-                        left_main = true;
+                        saw_other_screen = true;
                         unchanged_since = None;
                         false
                     }
@@ -2030,7 +2217,10 @@ impl ServantEnhancementRunner {
             if start.elapsed() >= ANIMATION_TIMEOUT {
                 return Err(WaitFailure::Unverifiable(format!("{label}等待超时")));
             }
-            if last_tap.elapsed() >= Duration::from_millis(2000) {
+            // Only advance an unanchored/animation frame. Once a known page is
+            // up (e.g. the enhancement main screen) there is no dialogue to
+            // skip, and the periodic bottom tap just pokes the UI.
+            if screen == Screen::Unknown && last_tap.elapsed() >= Duration::from_millis(2000) {
                 self.tap(BOTTOM_TAP, "点击跳过对话")
                     .map_err(WaitFailure::Fatal)?;
                 last_tap = Instant::now();
@@ -2424,15 +2614,43 @@ impl ServantEnhancementRunner {
             .is_some())
     }
 
+    /// Scroll the strengthen submenu back to the top so its 从者强化 entry is on
+    /// screen again.
+    fn scroll_enhance_menu_top(&mut self) -> Result<(), String> {
+        self.swipe(
+            Point::new(0.50, 0.34),
+            Point::new(0.50, 0.82),
+            400,
+            "强化菜单回到顶部",
+        )?;
+        self.settle(400);
+        Ok(())
+    }
+
     /// Strengthen → servant enhance: tap the detected entry, then poll for the
     /// top-left return button that both the select list and the main screen show.
     fn enter_servant_enhance_probe(&mut self) -> Result<(), String> {
-        let found = self.wait_for_template(
+        let mut found = self.wait_for_template(
             "从者强化",
             "enhancement/menu_servant_enhance",
             ENHANCE_MENU_REGION,
             800,
         )?;
+        // The submenu scrolls: when it rests at the bottom the anchor is not on
+        // screen, and the fixed fallback point would hit whatever row is there
+        // (圣杯转临 / 灵衣开放 / 职阶星图分值) instead of 从者强化.
+        for _ in 0..2 {
+            if found.is_some() {
+                break;
+            }
+            self.scroll_enhance_menu_top()?;
+            found = self.wait_for_template(
+                "从者强化",
+                "enhancement/menu_servant_enhance",
+                ENHANCE_MENU_REGION,
+                800,
+            )?;
+        }
         let point = found.unwrap_or(ENHANCE_SERVANT_ENTRY);
         self.tap(point, "进入从者强化")?;
         // The enhancement select list and the main screen both show the
@@ -2452,7 +2670,7 @@ impl ServantEnhancementRunner {
         match screen {
             Screen::HomeClosed => self.navigate(HOME_MENU_BUTTON, "打开菜单"),
             Screen::HomeOpen => self.navigate(HOME_STRENGTHEN_BUTTON, "进入强化"),
-            Screen::EnhanceMenu => self.navigate(ENHANCE_SERVANT_ENTRY, "进入从者强化"),
+            Screen::EnhanceMenu => self.enter_servant_enhance_probe(),
             _ => Ok(()),
         }
     }
@@ -2756,7 +2974,13 @@ pub(super) fn classify_screen(text: &str) -> Screen {
     if text.contains("强化用素材") || text.contains("请先选择想要强化的从者") {
         return Screen::Main;
     }
-    if text.contains("从者技能强化") || text.contains("概念礼装强化") {
+    if text.contains("从者技能强化")
+        || text.contains("概念礼装强化")
+        // The strengthen submenu scrolls; when it rests at the bottom the
+        // 从者强化 entry is off-screen and only these rows are visible.
+        || text.contains("灵衣开放")
+        || text.contains("职阶星图分值")
+    {
         return Screen::EnhanceMenu;
     }
     if text.contains("个人空间") || text.contains("召唤") {

@@ -755,6 +755,10 @@ pub struct EnhancementCurrentLevelResult {
     pub found: bool,
     #[serde(default)]
     pub current: Option<u32>,
+    /// The level cap displayed right of the slash (`118/120`), when the reader
+    /// could split and recognize it. `None` leaves the cap unknown.
+    #[serde(default)]
+    pub max: Option<u32>,
     #[serde(default)]
     pub text: String,
     #[serde(default)]

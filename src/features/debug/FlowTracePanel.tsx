@@ -1,7 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Button, Checkbox, Flex, Text } from "@radix-ui/themes";
-import type { FlowStepDto, FlowTraceSnapshotDto } from "../../types/flowTrace";
+import { Button, Checkbox, Flex, Select, Text } from "@radix-ui/themes";
+import type {
+  FlowStepDto,
+  FlowTraceSnapshotDto,
+  ServantEnhancementFlowStage,
+} from "../../types/flowTrace";
+import { SERVANT_ENHANCEMENT_FLOW_STAGE_LABELS } from "../../types/flowTrace";
+
+type FlowTask = "queue" | "flow";
+
+const FLOW_STAGES: ServantEnhancementFlowStage[] = [
+  "full",
+  "selectServant",
+  "enhanceToCap",
+  "ascensionOrGrail",
+];
 
 const POLL_INTERVAL_MS = 500;
 
@@ -24,6 +38,8 @@ export function FlowTracePanel() {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [queueCount, setQueueCount] = useState<number | null>(null);
+  const [task, setTask] = useState<FlowTask>("queue");
+  const [stage, setStage] = useState<ServantEnhancementFlowStage>("full");
 
   const refreshQueue = useCallback(async () => {
     try {
@@ -86,7 +102,11 @@ export function FlowTracePanel() {
     setMessage(null);
     try {
       await invoke("flow_trace_start");
-      await invoke("start_servant_enhancement_automation");
+      if (task === "queue") {
+        await invoke("start_servant_enhancement_automation");
+      } else {
+        await invoke("start_servant_enhancement_automation", { stage });
+      }
       setFollow(true);
       await poll();
       await refreshQueue();
@@ -117,6 +137,19 @@ export function FlowTracePanel() {
     }
   };
 
+  const handleExport = async () => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      const path = await invoke<string>("flow_trace_export");
+      setMessage(`已导出流程记录：${path}`);
+    } catch (err) {
+      setMessage(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleClear = async () => {
     setBusy(true);
     try {
@@ -135,12 +168,41 @@ export function FlowTracePanel() {
   return (
     <Flex direction="column" className="flow-trace" gap="2">
       <Flex align="center" gap="2" wrap="wrap" className="flow-trace-controls">
+        <Select.Root
+          value={task}
+          onValueChange={(value) => setTask(value as FlowTask)}
+        >
+          <Select.Trigger aria-label="流程任务" />
+          <Select.Content>
+            <Select.Item value="queue">强化队列（当前流程）</Select.Item>
+            <Select.Item value="flow">强化任务流程</Select.Item>
+          </Select.Content>
+        </Select.Root>
+        {task === "flow" && (
+          <Select.Root
+            value={stage}
+            onValueChange={(value) => setStage(value as ServantEnhancementFlowStage)}
+          >
+            <Select.Trigger aria-label="流程阶段" />
+            <Select.Content>
+              {FLOW_STAGES.map((value) => (
+                <Select.Item key={value} value={value}>
+                  {SERVANT_ENHANCEMENT_FLOW_STAGE_LABELS[value]}
+                </Select.Item>
+              ))}
+            </Select.Content>
+          </Select.Root>
+        )}
         <Button
           type="button"
           size="1"
           onClick={() => void handleStart()}
           disabled={busy || running}
-          title="开始记录并启动从者强化队列（需已配置强化队列且停在主页）"
+          title={
+            task === "queue"
+              ? "开始记录并启动从者强化队列（需已配置强化队列且停在主页）"
+              : "开始记录并只执行所选强化阶段（使用队列中第一个启用的从者）"
+          }
         >
           开始流程测试
         </Button>
@@ -153,6 +215,17 @@ export function FlowTracePanel() {
           disabled={busy || !running}
         >
           停止
+        </Button>
+        <Button
+          type="button"
+          size="1"
+          variant="soft"
+          color="gray"
+          onClick={() => void handleExport()}
+          disabled={busy || steps.length === 0}
+          title="把全部步骤与工具耗时写进 app 数据目录的 debug/flow-trace-*.json"
+        >
+          导出
         </Button>
         <Button
           type="button"
@@ -173,6 +246,10 @@ export function FlowTracePanel() {
         </label>
         <Text size="1" color="gray">
           {running ? "记录中" : snapshot && snapshot.steps.length > 0 ? "已停止" : "就绪"}
+          {" · "}
+          {task === "queue"
+            ? "强化队列"
+            : `强化任务流程：${SERVANT_ENHANCEMENT_FLOW_STAGE_LABELS[stage]}`}
         </Text>
         <Text size="1" color="gray">
           总耗时 {formatMs(snapshot?.totalMs ?? 0)} · {steps.length} 步
@@ -194,8 +271,9 @@ export function FlowTracePanel() {
         <div className="flow-trace-list" role="list" ref={listRef}>
           {steps.length === 0 && (
             <Text size="1" color="gray">
-              还没有记录。点击「开始流程测试」后在游戏主页启动强化队列，
-              这里会实时列出每一步动作和工具耗时。
+              还没有记录。先选择上面的「流程任务」：默认「强化队列」会跑完整队列；
+              选「强化任务流程」可只测试 选择从者 / 强化到满级 / 灵基再临·圣杯降临 / 全部。
+              点击「开始流程测试」后，这里会实时列出每一步动作、工具与耗时。
             </Text>
           )}
           {steps.map((step) => (

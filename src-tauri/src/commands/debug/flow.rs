@@ -74,6 +74,40 @@ pub fn flow_trace_snapshot(
         .snapshot())
 }
 
+/// Write the recorded steps to `app_data_dir()/debug/flow-trace-<ms>.json` so a
+/// whole run can be inspected after the fact.
+#[cfg(any(debug_assertions, feature = "flow-trace"))]
+#[tauri::command]
+pub fn flow_trace_export(
+    app: crate::ProfileApp,
+    trace: State<'_, Mutex<FlowTrace>>,
+) -> Result<String, String> {
+    let snapshot = trace
+        .lock()
+        .map_err(|_| "flow trace lock poisoned".to_string())?
+        .snapshot();
+    if snapshot.steps.is_empty() {
+        return Err("还没有记录步骤，无法导出".into());
+    }
+    let dir = crate::profile_data_dir(&app).join("debug");
+    std::fs::create_dir_all(&dir).map_err(|err| format!("创建调试目录失败: {err}"))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|err| format!("系统时间异常: {err}"))?
+        .as_millis();
+    let path = dir.join(format!("flow-trace-{stamp}.json"));
+    let json = serde_json::to_string_pretty(&snapshot)
+        .map_err(|err| format!("序列化流程记录失败: {err}"))?;
+    std::fs::write(&path, json).map_err(|err| format!("写入流程记录失败: {err}"))?;
+    Ok(path.display().to_string())
+}
+
+#[cfg(not(any(debug_assertions, feature = "flow-trace")))]
+#[tauri::command]
+pub fn flow_trace_export() -> Result<String, String> {
+    Err("当前构建未启用流程追踪".into())
+}
+
 #[cfg(not(any(debug_assertions, feature = "flow-trace")))]
 #[tauri::command]
 pub fn flow_trace_snapshot() -> Result<serde_json::Value, String> {

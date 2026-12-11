@@ -132,6 +132,26 @@ describe("FlowTracePanel", () => {
     expect(invoke).not.toHaveBeenCalledWith("flow_trace_start");
   });
 
+  it("runs the selected enhancement flow stage instead of the whole queue", async () => {
+    mockInvoke();
+    const user = userEvent.setup();
+    renderWithTheme(<FlowTracePanel />);
+
+    await user.click(await screen.findByRole("combobox", { name: "流程任务" }));
+    await user.click(await screen.findByRole("option", { name: "强化任务流程" }));
+
+    await user.click(await screen.findByRole("combobox", { name: "流程阶段" }));
+    await user.click(await screen.findByRole("option", { name: "仅强化到满级" }));
+
+    await user.click(screen.getByRole("button", { name: "开始流程测试" }));
+
+    expect(invoke).toHaveBeenCalledWith("flow_trace_start");
+    expect(invoke).toHaveBeenCalledWith(
+      "start_servant_enhancement_automation",
+      { stage: "enhanceToCap" }
+    );
+  });
+
   it("starts tracing together with the enhancement queue", async () => {
     mockInvoke();
     const user = userEvent.setup();
@@ -157,6 +177,21 @@ describe("FlowTracePanel", () => {
 
     expect(await screen.findByText(/从者强化队列为空/)).toBeInTheDocument();
     expect(invoke).toHaveBeenCalledWith("flow_trace_stop");
+  });
+
+  it("exports the recorded steps to a file", async () => {
+    mockInvoke({
+      flow_trace_export: "/tmp/app-data/debug/flow-trace-1.json",
+    });
+    const user = userEvent.setup();
+    renderWithTheme(<FlowTracePanel />);
+
+    await user.click(await screen.findByRole("button", { name: "导出" }));
+
+    expect(invoke).toHaveBeenCalledWith("flow_trace_export");
+    expect(
+      await screen.findByText(/已导出流程记录：\/tmp\/app-data\/debug\/flow-trace-1\.json/)
+    ).toBeInTheDocument();
   });
 
   it("clears the recorded steps", async () => {

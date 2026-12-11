@@ -50,11 +50,25 @@ def split_current_level(image: np.ndarray, region: dict | None = None) -> tuple[
     No text recognition or level-cap parsing participates in this separation.
     Unknown/ambiguous geometry returns no crop instead of guessing a prefix.
     """
+    crop, _max_crop, diagnostics = split_level_crops(image, region)
+    return crop, diagnostics
+
+
+def split_level_crops(
+    image: np.ndarray, region: dict | None = None
+) -> tuple[np.ndarray | None, np.ndarray | None, dict]:
+    """Split the level field into the current level and the level cap.
+
+    The current crop keeps the digits left of the slash. The cap crop keeps the
+    digits right of it, which decide whether the servant is already at its
+    current cap (grail / ascension needed). The cap crop is ``None`` when its
+    geometry is not trustworthy; that never invalidates the current level.
+    """
     diagnostics: dict = {"failReason": None}
 
     def fail(reason: str):
         diagnostics["failReason"] = reason
-        return None, diagnostics
+        return None, None, diagnostics
 
     if image.size == 0:
         return fail("empty_frame")
@@ -123,12 +137,55 @@ def split_current_level(image: np.ndarray, region: dict | None = None) -> tuple[
     crop = cv2.copyMakeBorder(crop, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=(255, 255, 255))
     diagnostics["digitCount"] = len(digits)
     diagnostics["currentBounds"] = {"x": left, "y": top, "w": right - left, "h": bottom - top}
-    return crop, diagnostics
+    max_crop = _cap_crop(components, slash, mask, diagnostics)
+    return crop, max_crop, diagnostics
+
+
+def _cap_crop(components, slash, mask, diagnostics) -> np.ndarray | None:
+    """Retain the digits right of the slash (the servant's current level cap)."""
+    digits = [
+        item
+        for item in components
+        if item["x"] >= slash["x"] + slash["w"]
+    ]
+    digits.sort(key=lambda item: item["x"])
+    if not 1 <= len(digits) <= 3:
+        return None
+    for item in digits:
+        overlap = min(item["y"] + item["h"], slash["y"] + slash["h"]) - max(item["y"], slash["y"])
+        if overlap < min(item["h"], slash["h"]) * 0.7:
+            return None
+    if digits[0]["x"] - (slash["x"] + slash["w"]) > 40:
+        return None
+    if any(right["x"] - (left["x"] + left["w"]) > 24 for left, right in zip(digits, digits[1:])):
+        return None
+    left = min(item["x"] for item in digits)
+    top = min(item["y"] for item in digits)
+    right = max(item["x"] + item["w"] for item in digits)
+    bottom = max(item["y"] + item["h"] for item in digits)
+    if left <= 1 or top <= 1 or bottom >= mask.shape[0] - 1:
+        return None
+    glyph_mask = np.zeros((bottom - top, right - left), dtype=np.uint8)
+    for item in digits:
+        x, y, w, h = (item[key] for key in ("x", "y", "w", "h"))
+        glyph_mask[y - top:y - top + h, x - left:x - left + w] = mask[y:y + h, x:x + w]
+    crop = cv2.cvtColor(255 - glyph_mask, cv2.COLOR_GRAY2BGR)
+    crop = cv2.copyMakeBorder(crop, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+    diagnostics["capDigitCount"] = len(digits)
+    diagnostics["capBounds"] = {"x": left, "y": top, "w": right - left, "h": bottom - top}
+    return crop
 
 
 def read_current_level(image: np.ndarray, recognize: Callable, region: dict | None = None) -> dict:
-    crop, diagnostics = split_current_level(image, region)
-    result = {"found": False, "current": None, "text": "", "failReason": diagnostics["failReason"], "diagnostics": diagnostics}
+    crop, cap_crop, diagnostics = split_level_crops(image, region)
+    result = {
+        "found": False,
+        "current": None,
+        "max": None,
+        "text": "",
+        "failReason": diagnostics["failReason"],
+        "diagnostics": diagnostics,
+    }
     if crop is None:
         return result
     raw, _ = recognize([crop])
@@ -148,4 +205,30 @@ def read_current_level(image: np.ndarray, recognize: Callable, region: dict | No
     else:
         result.update(found=True, current=int(text), failReason=None)
     diagnostics["failReason"] = result["failReason"]
+    if result["found"] and cap_crop is not None:
+        result["max"] = _read_cap_value(cap_crop, recognize, diagnostics)
     return result
+
+
+def _read_cap_value(crop: np.ndarray, recognize: Callable, diagnostics: dict) -> int | None:
+    """Read the level cap digits; a rejected read leaves the cap unknown."""
+    raw, _ = recognize([crop])
+    if len(raw) != 1:
+        diagnostics["capFailReason"] = "cap_ocr_empty"
+        return None
+    text, confidence = raw[0]
+    text = unicodedata.normalize("NFKC", str(text)).strip()
+    diagnostics["capText"] = text
+    diagnostics["capConfidence"] = float(confidence)
+    if (
+        not text.isascii()
+        or not text.isdigit()
+        or len(text) != diagnostics.get("capDigitCount", 0)
+        or text.startswith("0")
+        or not math.isfinite(float(confidence))
+        or float(confidence) < 0.95
+        or not 1 <= int(text) <= 150
+    ):
+        diagnostics["capFailReason"] = "cap_ocr_rejected"
+        return None
+    return int(text)

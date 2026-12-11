@@ -362,6 +362,7 @@ pub fn run() {
             commands::debug::flow_trace_stop,
             commands::debug::flow_trace_clear,
             commands::debug::flow_trace_snapshot,
+            commands::debug::flow_trace_export,
             commands::debug::debug_list_servant_assets,
             commands::debug::warm_sidecar,
             commands::bench::bench_list_cases,

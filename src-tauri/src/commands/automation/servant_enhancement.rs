@@ -5,9 +5,9 @@ use crate::commands::catalog::load_servant_enhancement_target;
 use crate::servant_enhancement::{
     natural_max_for_rarity, normalize_level, servant_enhancement_lifecycle_transition, EntryStatus,
     ServantEnhancementAutomationEvent, ServantEnhancementEntry, ServantEnhancementEntryInput,
-    ServantEnhancementEntryState, ServantEnhancementLifecycleEvent, ServantEnhancementQueueStore,
-    ServantEnhancementRunner, ServantEnhancementRunnerHandle, ServantEnhancementRunnerState,
-    ServantEnhancementStatePayload, EVENT_NAME,
+    ServantEnhancementEntryState, ServantEnhancementFlowStage, ServantEnhancementLifecycleEvent,
+    ServantEnhancementQueueStore, ServantEnhancementRunner, ServantEnhancementRunnerHandle,
+    ServantEnhancementRunnerState, ServantEnhancementStatePayload, EVENT_NAME,
 };
 use std::collections::HashSet;
 
@@ -162,7 +162,10 @@ pub(crate) fn start_servant_enhancement_automation(
     store: tauri::State<'_, Mutex<ServantEnhancementQueueStore>>,
     coordinator: crate::ProfileState<DeviceOperationCoordinator>,
     debug_state: crate::ProfileState<debug::DebugSidecar>,
+    stage: Option<ServantEnhancementFlowStage>,
 ) -> Result<(), String> {
+    let flow_test = stage.is_some();
+    let flow_stage = stage.unwrap_or_default();
     let server = *app.state::<Mutex<Server>>().lock().unwrap();
     if server != Server::Cn {
         return Err("当前仅支持国服从者强化自动化".into());
@@ -189,6 +192,10 @@ pub(crate) fn start_servant_enhancement_automation(
     }
     if targets.is_empty() {
         return Err("从者强化队列中没有启用的从者".into());
+    }
+    if flow_stage != ServantEnhancementFlowStage::Full {
+        // A flow-test stage runs the first enabled servant only.
+        targets.truncate(1);
     }
 
     let automation_lease = coordinator.reserve(DeviceOperation::Automation(
@@ -274,6 +281,8 @@ pub(crate) fn start_servant_enhancement_automation(
             cancel,
             input_size,
             targets,
+            flow_stage,
+            flow_test,
             Some(debug_sidecar),
         );
         runner.run();

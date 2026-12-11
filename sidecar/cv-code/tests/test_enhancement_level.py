@@ -56,6 +56,37 @@ def test_reads_levels_behind_a_dimming_overlay(level, scale):
     assert result["diagnostics"]["whiteCutoff"] < 235
 
 
+@pytest.mark.parametrize("level,cap", ((1, 40), (37, 40), (40, 40), (80, 80)))
+def test_reads_the_level_cap_right_of_the_slash(level, cap):
+    """The cap decides whether a grail/ascension is needed, so it is read too."""
+    calls = []
+
+    def sequence_recognizer(images):
+        calls.append(len(images))
+        text = str(level) if len(calls) == 1 else str(cap)
+        return ([(text, 1.0)], 0.0)
+
+    result = read_current_level(frame(fixture(level)), sequence_recognizer)
+    assert result["found"] is True
+    assert result["current"] == level
+    assert result["max"] == cap
+
+
+def test_cap_stays_unknown_when_its_read_is_rejected():
+    """A failed cap read must not invalidate the current level."""
+    calls = []
+
+    def sequence_recognizer(images):
+        calls.append(1)
+        text = "37" if len(calls) == 1 else ""
+        return ([(text, 1.0)], 0.0)
+
+    result = read_current_level(frame(fixture(37)), sequence_recognizer)
+    assert result["found"] is True
+    assert result["current"] == 37
+    assert result["max"] is None
+
+
 def test_undimmed_field_keeps_the_absolute_white_cutoff():
     _, diagnostics = split_current_level(frame(fixture(37)))
     assert diagnostics["whiteCutoff"] == 235

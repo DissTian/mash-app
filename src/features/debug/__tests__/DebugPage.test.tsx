@@ -878,7 +878,7 @@ describe("DebugPage", () => {
 
     expect(body()?.classList.contains("debug-body-flow")).toBe(true);
     expect(
-      await screen.findByText(/点击「开始流程测试」后在游戏主页启动强化队列/)
+      await screen.findByText(/点击「开始流程测试」后，这里会实时列出每一步动作/)
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "开始流程测试" })).toBeInTheDocument();
 

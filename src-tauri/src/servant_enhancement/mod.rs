@@ -66,6 +66,32 @@ pub struct ServantEnhancementEntryInput {
     pub enabled: bool,
 }
 
+/// Which part of the enhancement task a debug flow-test run executes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ServantEnhancementFlowStage {
+    /// Normal queue behaviour: every enabled entry runs to its target level.
+    #[default]
+    Full,
+    /// Stop once the target servant is selected on the enhancement screen.
+    SelectServant,
+    /// Stop once the servant reached its current level cap.
+    EnhanceToCap,
+    /// Perform one ascension / grail and stop.
+    AscensionOrGrail,
+}
+
+impl ServantEnhancementFlowStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => "强化任务全流程",
+            Self::SelectServant => "选择从者",
+            Self::EnhanceToCap => "强化到满级",
+            Self::AscensionOrGrail => "灵基再临/圣杯降临",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EntryStatus {
