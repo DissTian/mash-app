@@ -14,6 +14,35 @@ import numpy as np
 # higher-resolution captures without changing the recognition crop's geometry.
 LEVEL_REGION = {"x": 634 / 1920, "y": 670 / 1080, "w": 259 / 1920, "h": 86 / 1080}
 
+# 235 was measured on an unobstructed frame: the digits are pure white and the
+# pale panel behind them stays below that cutoff. A dimming overlay (the
+# 强化-confirmation dialog, a prompt, a transition) scales the whole field down
+# uniformly, and an absolute cutoff then selects no pixel at all — the slash is
+# reported missing even though it is still on screen. Keep the historical
+# absolute cutoff while the field is bright, and follow the field's own
+# brightest glyphs once it has been dimmed.
+LEVEL_WHITE_CUTOFF = 235
+LEVEL_BRIGHT_REFERENCE = 240
+LEVEL_DIMMED_RATIO = 0.92
+LEVEL_MIN_BRIGHT_REFERENCE = 40
+
+
+def white_text_mask(gray: np.ndarray) -> tuple[np.ndarray | None, float]:
+    """Isolate the white level glyphs, tolerating a uniformly dimmed field.
+
+    Returns ``(mask, reference)``; ``mask`` is ``None`` when the field has no
+    usable bright glyphs (blank or flat frame), and ``reference`` carries the
+    brightest level that drove the cutoff for diagnostics.
+    """
+    brightest = float(np.percentile(gray, 99.9))
+    if brightest >= LEVEL_BRIGHT_REFERENCE:
+        cutoff = float(LEVEL_WHITE_CUTOFF)
+    elif brightest < LEVEL_MIN_BRIGHT_REFERENCE:
+        return None, brightest
+    else:
+        cutoff = brightest * LEVEL_DIMMED_RATIO
+    return cv2.inRange(gray, cutoff, 255), cutoff
+
 
 def split_current_level(image: np.ndarray, region: dict | None = None) -> tuple[np.ndarray | None, dict]:
     """Locate the thin rising slash in the image, then retain whole digits left of it.
@@ -41,7 +70,10 @@ def split_current_level(image: np.ndarray, region: dict | None = None) -> tuple[
     # source frame size. Only this small field is resized, not the full frame.
     roi = cv2.resize(image[y0:y1, x0:x1], (259, 86), interpolation=cv2.INTER_AREA)
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    mask = cv2.inRange(gray, 235, 255)
+    mask, cutoff = white_text_mask(gray)
+    diagnostics["whiteCutoff"] = cutoff
+    if mask is None:
+        return fail("low_contrast")
     count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
     components = []
     slashes = []

@@ -1,8 +1,10 @@
 use super::runner::{
-    classify_screen, current_level_from_result, decide_main_action, filter_class_point,
-    grail_wait_done, main_shows_empty_selection, parse_bare_level, read_level_from_ocr,
-    resolve_current_level_reads, EntryOutcome, MainAction, Screen, SelectionFailure,
-    SelectionOutcome, SelectionProgress, SERVANT_FACE_MATCH_CROP, TWO_EXP_FACE_MATCH_CROP,
+    classify_screen, current_level_from_result, decide_main_action, enhance_progress,
+    filter_class_point, grail_wait_done, main_shows_empty_selection, parse_bare_level,
+    read_level_from_ocr, resolve_current_level_reads, resolve_level_reuse, wait_outcome,
+    CurrentLevelRead, EnhanceProgress, EntryOutcome, LevelResolution, MainAction, Screen,
+    SelectionFailure, SelectionOutcome, SelectionProgress, WaitFailure,
+    SERVANT_FACE_MATCH_CROP, TWO_EXP_FACE_MATCH_CROP,
 };
 use crate::screen::{EnhancementCurrentLevelResult, NormRect, OcrFragment, OcrRegionResult};
 use super::*;
@@ -37,6 +39,107 @@ fn current_level_result_requires_found_value_inside_bounds() {
     for level in [0, 151] {
         assert!(current_level_from_result(result(true, Some(level), "", None)).is_err());
     }
+}
+
+#[test]
+fn level_reuse_prefers_the_last_confirmed_reading_over_giving_up() {
+    assert_eq!(
+        resolve_level_reuse(CurrentLevelRead::Confirmed(37), Some(114)),
+        LevelResolution::Confirmed(37)
+    );
+    // A dimmed or overlaid frame falls back to the level this entry already
+    // confirmed instead of spending a retry; the caller re-reads next round.
+    assert_eq!(
+        resolve_level_reuse(CurrentLevelRead::Unknown("slash_not_found".into()), Some(114)),
+        LevelResolution::Reused {
+            level: 114,
+            reason: "slash_not_found".into()
+        }
+    );
+    assert_eq!(
+        resolve_level_reuse(CurrentLevelRead::Unknown("slash_not_found".into()), None),
+        LevelResolution::Unknown("slash_not_found".into())
+    );
+    assert_eq!(
+        resolve_level_reuse(CurrentLevelRead::Cancelled, Some(114)),
+        LevelResolution::Cancelled
+    );
+}
+
+#[test]
+fn enhancement_wait_reports_progress_changes_and_a_stall() {
+    const LIMIT: u64 = 20_000;
+    // A changed level finishes the wait and refreshes the recorded level.
+    assert_eq!(
+        enhance_progress(114, &CurrentLevelRead::Confirmed(115), 0, LIMIT, false, 0),
+        EnhanceProgress::Advanced(115)
+    );
+    // The pre-enhancement level is still on screen: keep waiting until the
+    // stall limit instead of hanging until the animation timeout.
+    assert_eq!(
+        enhance_progress(114, &CurrentLevelRead::Confirmed(114), 0, LIMIT, false, 0),
+        EnhanceProgress::Waiting
+    );
+    // One batch of EXP cards can move only the EXP bar. Once the game is back
+    // on the main page with the old level, the enhancement counts as finished
+    // so the caller can enhance again instead of waiting for a level change.
+    assert_eq!(
+        enhance_progress(114, &CurrentLevelRead::Confirmed(114), 0, LIMIT, true, 1_000),
+        EnhanceProgress::Waiting
+    );
+    assert_eq!(
+        enhance_progress(114, &CurrentLevelRead::Confirmed(114), 0, LIMIT, true, 5_000),
+        EnhanceProgress::FinishedWithoutChange
+    );
+    // Without leaving the main page the same state is a stuck wait.
+    assert_eq!(
+        enhance_progress(114, &CurrentLevelRead::Confirmed(114), LIMIT, LIMIT, false, 5_000),
+        EnhanceProgress::Unverifiable("强化结果无法确认：主界面等级仍为 Lv.114".into())
+    );
+    // Unreadable but not yet stalled: a reuse keeps the loop going and the
+    // next iteration reads the live frame again.
+    assert_eq!(
+        enhance_progress(
+            114,
+            &CurrentLevelRead::Unknown("slash_not_found".into()),
+            5_000,
+            LIMIT,
+            false,
+            5_000
+        ),
+        EnhanceProgress::Waiting
+    );
+    assert_eq!(
+        enhance_progress(
+            114,
+            &CurrentLevelRead::Unknown("slash_not_found".into()),
+            LIMIT,
+            LIMIT,
+            false,
+            0
+        ),
+        EnhanceProgress::Unverifiable("强化结果无法确认：slash_not_found".into())
+    );
+    assert_eq!(
+        enhance_progress(114, &CurrentLevelRead::Cancelled, LIMIT, LIMIT, false, 0),
+        EnhanceProgress::Cancelled
+    );
+}
+
+#[test]
+fn unverifiable_result_skips_only_the_current_servant() {
+    assert_eq!(
+        wait_outcome(WaitFailure::Unverifiable(
+            "强化结果无法确认：slash_not_found".into()
+        )),
+        Ok(EntryOutcome::Skipped(
+            "强化结果无法确认：slash_not_found".into()
+        ))
+    );
+    assert_eq!(
+        wait_outcome(WaitFailure::Fatal("等级识别命令失败".into())),
+        Err("等级识别命令失败".into())
+    );
 }
 
 #[test]

@@ -45,6 +45,32 @@ def test_splits_actual_current_digits_before_recognition(level, width):
     assert np.all(crop[:10] == 255)
 
 
+@pytest.mark.parametrize("level", (1, 37, 40, 80))
+@pytest.mark.parametrize("scale", (0.6, 0.45))
+def test_reads_levels_behind_a_dimming_overlay(level, scale):
+    """A modal dialog dims the whole field; the ghosted level must still read."""
+    dimmed = np.clip(fixture(level).astype(np.float32) * scale, 0, 255).astype(np.uint8)
+    result = read_current_level(frame(dimmed), recognizer(str(level)))
+    assert result["found"] is True, result
+    assert result["current"] == level
+    assert result["diagnostics"]["whiteCutoff"] < 235
+
+
+def test_undimmed_field_keeps_the_absolute_white_cutoff():
+    _, diagnostics = split_current_level(frame(fixture(37)))
+    assert diagnostics["whiteCutoff"] == 235
+
+
+def test_dark_flat_frame_is_rejected_as_low_contrast():
+    def unexpected(images):
+        pytest.fail("A flat dark field must be rejected before OCR")
+
+    image = np.full((86, 259, 3), 20, dtype=np.uint8)
+    result = read_current_level(frame(image), unexpected)
+    assert result["found"] is False
+    assert result["failReason"] == "low_contrast"
+
+
 def test_excludes_maximum_even_if_its_text_changes():
     image = fixture(37)
     original, _ = split_current_level(frame(image))

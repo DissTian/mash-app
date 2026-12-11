@@ -141,6 +141,17 @@ const RESULT_PROMPT_REGION: NormRect = NormRect {
     w: 0.36,
     h: 0.10,
 };
+// The result page's "请点击游戏界面" prompt sits on top of the servant art, and
+// the bundled template carries that art as background: it only matches the
+// servant it was cropped from (measured 0.47 on a different servant's page).
+// Read the strip with the recognition-only model instead, which is independent
+// of the background behind the glyphs.
+const RESULT_PROMPT_STRIP: NormRect = NormRect {
+    x: 0.28,
+    y: 0.86,
+    w: 0.44,
+    h: 0.10,
+};
 const SELECT_TITLE_REGION: NormRect = NormRect {
     x: 0.10,
     y: 0.01,
@@ -318,6 +329,22 @@ const NAV_MAX_TICKS: u32 = 70;
 const UNKNOWN_MAX_TICKS: u32 = 16;
 const LEVEL_CONFIRM_INTERVAL: Duration = Duration::from_millis(250);
 const ANIMATION_TIMEOUT: Duration = Duration::from_secs(75);
+/// A dimmed or overlaid frame can keep the level line unreadable after an
+/// enhancement. Real queue runs needed around 20-30 s between the tap and the
+/// readable new level, so the stall window stays well above that and only gives
+/// up when the main page has shown no level change at all for this long; the
+/// caller then skips to the next servant instead of hanging until
+/// `ANIMATION_TIMEOUT`.
+const ENHANCE_RESULT_STALL_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long the main page must keep showing the same level after a completed
+/// enhancement before the attempt counts as "finished without levelling up".
+/// One enhancement can consume the selected EXP cards and only move the EXP
+/// bar, so this is a normal outcome that must lead to another enhancement.
+const ENHANCE_NO_CHANGE_SETTLE: Duration = Duration::from_secs(5);
+/// Consecutive no-level-change enhancements before the servant is skipped. The
+/// EXP bar is not read, so the count only has to be large enough for the cards
+/// on hand to cover one level.
+const ENHANCE_MAX_NO_CHANGE: u32 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Screen {
@@ -370,6 +397,108 @@ pub(super) enum CurrentLevelRead {
     Confirmed(u32),
     Unknown(String),
     Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum LevelResolution {
+    Confirmed(u32),
+    /// The fresh frame was unreadable, so the last level confirmed for this
+    /// entry stands until the next frame can be read.
+    Reused { level: u32, reason: String },
+    Unknown(String),
+    Cancelled,
+}
+
+/// Reuse the last confirmed level before giving up on a fresh reading.
+///
+/// A modal dialog or a transition dims the level line often enough that a
+/// single unreadable frame should not consume the retry budget; the next loop
+/// iteration reads again. Only a frame that cannot be read *and* an entry
+/// without any confirmed reading ends up as `Unknown`.
+pub(super) fn resolve_level_reuse(read: CurrentLevelRead, cached: Option<u32>) -> LevelResolution {
+    match read {
+        CurrentLevelRead::Confirmed(level) => LevelResolution::Confirmed(level),
+        CurrentLevelRead::Unknown(reason) => match cached {
+            Some(level) => LevelResolution::Reused { level, reason },
+            None => LevelResolution::Unknown(reason),
+        },
+        CurrentLevelRead::Cancelled => LevelResolution::Cancelled,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum EnhanceProgress {
+    Advanced(u32),
+    Waiting,
+    /// The game left the main page and came back with the same level: the
+    /// enhancement finished, but one batch of cards only moved the EXP bar.
+    /// The caller enhances again instead of waiting for a level change.
+    FinishedWithoutChange,
+    /// The main page kept showing the pre-enhancement state for too long.
+    Unverifiable(String),
+    Cancelled,
+}
+
+/// What one observation of the main screen says about the pending enhancement.
+///
+/// `left_main` records that the wait already saw the confirmation dialog or the
+/// animation, and `unchanged_ms` is how long the main page has shown the old
+/// level since then.
+pub(super) fn enhance_progress(
+    before_level: u32,
+    read: &CurrentLevelRead,
+    stalled_ms: u64,
+    stall_limit_ms: u64,
+    left_main: bool,
+    unchanged_ms: u64,
+) -> EnhanceProgress {
+    match read {
+        CurrentLevelRead::Confirmed(current) if *current != before_level => {
+            EnhanceProgress::Advanced(*current)
+        }
+        CurrentLevelRead::Confirmed(current) => {
+            if left_main && unchanged_ms >= ENHANCE_NO_CHANGE_SETTLE.as_millis() as u64 {
+                EnhanceProgress::FinishedWithoutChange
+            } else if stalled_ms >= stall_limit_ms {
+                EnhanceProgress::Unverifiable(format!(
+                    "强化结果无法确认：主界面等级仍为 Lv.{current}"
+                ))
+            } else {
+                EnhanceProgress::Waiting
+            }
+        }
+        CurrentLevelRead::Unknown(reason) => {
+            if stalled_ms >= stall_limit_ms {
+                EnhanceProgress::Unverifiable(format!("强化结果无法确认：{reason}"))
+            } else {
+                EnhanceProgress::Waiting
+            }
+        }
+        CurrentLevelRead::Cancelled => EnhanceProgress::Cancelled,
+    }
+}
+
+/// A result wait either cannot verify the result (skip this servant and let the
+/// queue continue) or hit an infrastructure failure (stop the queue).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum WaitFailure {
+    Unverifiable(String),
+    Fatal(String),
+}
+
+pub(super) fn wait_outcome(failure: WaitFailure) -> Result<EntryOutcome, String> {
+    match failure {
+        WaitFailure::Unverifiable(reason) => Ok(EntryOutcome::Skipped(reason)),
+        WaitFailure::Fatal(error) => Err(error),
+    }
+}
+
+/// Ascension/grail result waits keep their previous failure behaviour: an
+/// unverifiable result still stops the queue, matching the pre-existing flow.
+fn wait_failure_message(failure: WaitFailure) -> String {
+    match failure {
+        WaitFailure::Unverifiable(reason) | WaitFailure::Fatal(reason) => reason,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -550,6 +679,14 @@ pub struct ServantEnhancementRunner {
     template_size: (u32, u32),
     last_level_emit: Option<(String, u32)>,
     last_level_failure_emit: Option<String>,
+    /// Last level confirmed for the current entry. A dimmed or overlaid frame
+    /// reuses it instead of consuming the retry budget; the next loop iteration
+    /// reads the live frame again.
+    last_confirmed_level: Option<(String, u32)>,
+    last_reuse_emit: Option<String>,
+    /// Consecutive enhancements that finished without raising the level; reset
+    /// as soon as a level change is observed.
+    no_change_enhances: u32,
     /// Screen confirmed by a fast probe; the next loop iteration can skip the
     /// full-frame OCR and use this directly.
     known_screen: Option<Screen>,
@@ -588,6 +725,9 @@ impl ServantEnhancementRunner {
             template_size,
             last_level_emit: None,
             last_level_failure_emit: None,
+            last_confirmed_level: None,
+            last_reuse_emit: None,
+            no_change_enhances: 0,
             known_screen: None,
         }
     }
@@ -685,6 +825,11 @@ impl ServantEnhancementRunner {
 
     fn run_entry(&mut self, index: usize) -> Result<EntryOutcome, String> {
         let target = self.targets[index].clone();
+        // A reused level must never leak from the previous servant, and neither
+        // should the warning that announced it.
+        self.last_confirmed_level = None;
+        self.last_reuse_emit = None;
+        self.no_change_enhances = 0;
         self.set_current_entry(&target.entry_id, Some(&target.name_cn));
         self.update_entry(&target.entry_id, |entry| {
             entry.status = EntryStatus::Running;
@@ -1077,7 +1222,7 @@ impl ServantEnhancementRunner {
                         self.navigate(SERVANT_SELECT_PLUS, "选择从者")?;
                         continue;
                     }
-                    let current = match self.read_level() {
+                    let current = match self.read_level_or_reuse(&target.entry_id) {
                         CurrentLevelRead::Confirmed(current) => current,
                         CurrentLevelRead::Unknown(reason) => {
                             level_retries += 1;
@@ -1087,8 +1232,12 @@ impl ServantEnhancementRunner {
                                 LogLevel::Warn,
                             );
                             if level_retries > 6 {
+                                let frame = self
+                                    .capture_stuck_frame("level-unreadable")
+                                    .map(|path| format!("（已保存画面：{path}）"))
+                                    .unwrap_or_default();
                                 return Ok(EntryOutcome::Skipped(format!(
-                                    "无法确认当前从者等级：{reason}"
+                                    "无法确认当前从者等级：{reason}{frame}"
                                 )));
                             }
                             self.settle(500);
@@ -1114,7 +1263,10 @@ impl ServantEnhancementRunner {
                         MainAction::Enhance => {
                             recommendation_attempted = false;
                             self.trigger_enhance()?;
-                            self.wait_for_enhance_result(current)?;
+                            match self.wait_for_enhance_result(target, current) {
+                                Ok(()) => {}
+                                Err(failure) => return wait_outcome(failure),
+                            }
                         }
                         MainAction::Grail => {
                             self.emit(
@@ -1387,11 +1539,44 @@ impl ServantEnhancementRunner {
             return CurrentLevelRead::Cancelled;
         }
         match resolve_current_level_reads(first, second) {
-            Ok(current) => {
+            Ok(current) => CurrentLevelRead::Confirmed(current),
+            Err(reason) => CurrentLevelRead::Unknown(reason),
+        }
+    }
+
+    /// Read the live level, falling back to the last confirmed reading of this
+    /// entry when the frame is dimmed or overlaid, then reuse it. The fallback
+    /// does not replace re-reading: every caller's next loop iteration reads
+    /// again. Failures without any confirmed reading keep the old retry path.
+    fn read_level_or_reuse(&mut self, entry_id: &str) -> CurrentLevelRead {
+        let cached = self
+            .last_confirmed_level
+            .as_ref()
+            .filter(|(id, _)| id == entry_id)
+            .map(|(_, level)| *level);
+        match resolve_level_reuse(self.read_level(), cached) {
+            LevelResolution::Confirmed(level) => {
                 self.last_level_failure_emit = None;
-                CurrentLevelRead::Confirmed(current)
+                self.last_reuse_emit = None;
+                CurrentLevelRead::Confirmed(level)
             }
-            Err(reason) => {
+            LevelResolution::Reused { level, reason } => {
+                if self.last_reuse_emit.as_deref() != Some(reason.as_str()) {
+                    self.emit(
+                        SCREEN_MAIN,
+                        &format!(
+                            "当前等级暂无法确认（{reason}），沿用上次确认的 Lv.{level}"
+                        ),
+                        LogLevel::Warn,
+                    );
+                    self.last_reuse_emit = Some(reason.clone());
+                }
+                // The failure behind the reuse is not reported a second time:
+                // the reuse warning above already names its reason.
+                self.last_level_failure_emit = Some(reason);
+                CurrentLevelRead::Confirmed(level)
+            }
+            LevelResolution::Unknown(reason) => {
                 if self.last_level_failure_emit.as_ref() != Some(&reason) {
                     self.emit(
                         SCREEN_MAIN,
@@ -1402,10 +1587,46 @@ impl ServantEnhancementRunner {
                 }
                 CurrentLevelRead::Unknown(reason)
             }
+            LevelResolution::Cancelled => CurrentLevelRead::Cancelled,
         }
     }
 
+    /// Persist one live frame when the runner cannot verify a result, so the
+    /// exact screen behind a stuck run can be inspected afterwards.
+    fn capture_stuck_frame(&mut self, label: &str) -> Option<String> {
+        let jpeg = self.sidecar().get_frame_jpeg(0.0).ok()?;
+        let dir = crate::profile_data_dir(&self.app)
+            .join("debug")
+            .join("enhancement-stuck");
+        std::fs::create_dir_all(&dir).ok()?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis();
+        let path = dir.join(format!("{label}-{stamp}.jpg"));
+        std::fs::write(&path, jpeg).ok()?;
+        Some(path.display().to_string())
+    }
+
+    /// Classify the page from the bottom prompt strip only. Used while waiting
+    /// for an animation result, where the template anchor can be defeated by
+    /// the servant art behind the prompt and the full-frame OCR costs seconds.
+    fn probe_result_prompt(&mut self) -> Result<Option<Screen>, String> {
+        let texts = self
+            .sidecar()
+            .recognize_strips(None, &[RESULT_PROMPT_STRIP])
+            .map_err(|err| format!("识别结果提示失败: {err}"))?;
+        let text = normalize_text(&texts.join(" "));
+        let screen = classify_screen(&text);
+        Ok(if screen == Screen::Unknown {
+            None
+        } else {
+            Some(screen)
+        })
+    }
+
     fn note_level(&mut self, target: &ServantEnhancementTarget, current: u32) {
+        self.last_confirmed_level = Some((target.entry_id.clone(), current));
         let key = (target.entry_id.clone(), current);
         if self.last_level_emit.as_ref() == Some(&key) {
             return;
@@ -1433,23 +1654,116 @@ impl ServantEnhancementRunner {
         Ok(())
     }
 
-    fn wait_for_enhance_result(&mut self, before_level: u32) -> Result<(), String> {
-        self.wait_for_animation("强化动画", |runner, screen, _ocr| {
-            match screen {
-                Screen::Result | Screen::Overflow => true,
-                // If the pre-tap already accepted the confirmation and dismissed
-                // the result screen, the main page only counts as finished when
-                // the level actually changed. This also implements the required
-                // "re-check after every enhancement" loop.
-                Screen::Main => match runner.read_level() {
-                    CurrentLevelRead::Confirmed(current) => current != before_level,
-                    CurrentLevelRead::Unknown(_) | CurrentLevelRead::Cancelled => false,
-                },
-                _ => false,
+    fn wait_for_enhance_result(
+        &mut self,
+        target: &ServantEnhancementTarget,
+        before_level: u32,
+    ) -> Result<(), WaitFailure> {
+        let stall_limit_ms = ENHANCE_RESULT_STALL_TIMEOUT.as_millis() as u64;
+        let mut stalled_since: Option<Instant> = None;
+        let mut stall_reason: Option<String> = None;
+        let mut last_screen: Option<Screen> = None;
+        // Set once the wait has seen anything other than the main page after
+        // the tap: a confirmation dialog or the enhancement animation proves
+        // the game started the action.
+        let mut left_main = false;
+        let mut unchanged_since: Option<Instant> = None;
+        let mut finished_without_change = false;
+        let screen = self
+            .wait_for_animation("强化动画", |runner, screen, _ocr| {
+                if last_screen != Some(screen) {
+                    runner.emit(
+                        SCREEN_MAIN,
+                        &format!("强化等待：当前画面 {}", screen.label()),
+                        LogLevel::Debug,
+                    );
+                    last_screen = Some(screen);
+                }
+                match screen {
+                    Screen::Result | Screen::Overflow => true,
+                    // Re-check after every enhancement. A level change ends
+                    // the wait; once the game has left the main page and come
+                    // back with the same level, the batch only moved the EXP
+                    // bar and the caller enhances again (see enhance_progress).
+                    Screen::Main => {
+                        let read = runner.read_level_or_reuse(&target.entry_id);
+                        let stalled_ms = stalled_since
+                            .map(|started: Instant| started.elapsed().as_millis() as u64)
+                            .unwrap_or(0);
+                        let unchanged_ms = unchanged_since
+                            .map(|started: Instant| started.elapsed().as_millis() as u64)
+                            .unwrap_or(0);
+                        match enhance_progress(
+                            before_level,
+                            &read,
+                            stalled_ms,
+                            stall_limit_ms,
+                            left_main,
+                            unchanged_ms,
+                        ) {
+                            EnhanceProgress::Advanced(current) => {
+                                stalled_since = None;
+                                unchanged_since = None;
+                                runner.no_change_enhances = 0;
+                                runner.note_level(target, current);
+                                true
+                            }
+                            EnhanceProgress::Waiting => {
+                                stalled_since.get_or_insert_with(Instant::now);
+                                unchanged_since.get_or_insert_with(Instant::now);
+                                false
+                            }
+                            EnhanceProgress::FinishedWithoutChange => {
+                                finished_without_change = true;
+                                true
+                            }
+                            EnhanceProgress::Unverifiable(reason) => {
+                                stall_reason = Some(reason);
+                                true
+                            }
+                            EnhanceProgress::Cancelled => false,
+                        }
+                    }
+                    _ => {
+                        left_main = true;
+                        unchanged_since = None;
+                        false
+                    }
+                }
+            })?
+            .unwrap_or(Screen::Unknown);
+        if self.is_cancelled() {
+            return Ok(());
+        }
+        if finished_without_change {
+            self.no_change_enhances += 1;
+            if self.no_change_enhances > ENHANCE_MAX_NO_CHANGE {
+                let reason = format!(
+                    "连续 {} 次强化后等级未提升（Lv.{before_level}，可能素材不足以升级）",
+                    self.no_change_enhances
+                );
+                self.emit(SCREEN_MAIN, &reason, LogLevel::Warn);
+                return Err(WaitFailure::Unverifiable(reason));
             }
-        })?;
-        let (screen, _) = self.detect()?;
-        self.handle_result_screen(screen)
+            self.emit(
+                SCREEN_MAIN,
+                &format!(
+                    "强化完成但等级未变化（Lv.{before_level}），继续强化（第 {}/{} 次）",
+                    self.no_change_enhances, ENHANCE_MAX_NO_CHANGE
+                ),
+                LogLevel::Info,
+            );
+            return Ok(());
+        }
+        if let Some(reason) = stall_reason {
+            let frame = self
+                .capture_stuck_frame("enhance-stall")
+                .map(|path| format!("（已保存画面：{path}）"))
+                .unwrap_or_default();
+            self.emit(SCREEN_MAIN, &format!("{reason}{frame}"), LogLevel::Warn);
+            return Err(WaitFailure::Unverifiable(reason));
+        }
+        self.handle_result_screen(screen).map_err(WaitFailure::Fatal)
     }
 
     fn handle_result_screen(&mut self, screen: Screen) -> Result<(), String> {
@@ -1505,6 +1819,8 @@ impl ServantEnhancementRunner {
                 || (screen == Screen::Grail
                     && text.contains("尚未达到圣杯转临所需的等级"))
         })
+        .map(|_| ())
+        .map_err(wait_failure_message)
     }
 
     fn wait_for_grail_result(&mut self) -> Result<(), String> {
@@ -1521,11 +1837,19 @@ impl ServantEnhancementRunner {
                 && runner.frame_is_stable().unwrap_or(false);
             grail_wait_done(screen, &text, confirm_seen, settled_grail)
         })
+        .map(|_| ())
+        .map_err(wait_failure_message)
     }
 
     /// Poll while the long servant dialogue plays. Periodic centre taps advance
     /// the dialogue, matching the game's own "tap to continue" affordance.
-    fn wait_for_animation<F>(&mut self, label: &str, mut done: F) -> Result<(), String>
+    /// Returns the screen that ended the wait, so the caller does not have to
+    /// re-detect a screen it just observed.
+    fn wait_for_animation<F>(
+        &mut self,
+        label: &str,
+        mut done: F,
+    ) -> Result<Option<Screen>, WaitFailure>
     where
         F: FnMut(&mut ServantEnhancementRunner, Screen, &OcrRegionResult) -> bool,
     {
@@ -1533,12 +1857,12 @@ impl ServantEnhancementRunner {
         let mut last_tap = Instant::now() - Duration::from_secs(4);
         loop {
             if self.is_cancelled() {
-                return Ok(());
+                return Ok(None);
             }
-            let probed = self.probe_screen()?;
+            let probed = self.probe_screen().map_err(WaitFailure::Fatal)?;
             let (screen, ocr) = match probed {
                 Some(screen) => {
-                    let text = self.fast_text(screen)?;
+                    let text = self.fast_text(screen).map_err(WaitFailure::Fatal)?;
                     (
                         screen,
                         OcrRegionResult {
@@ -1548,17 +1872,30 @@ impl ServantEnhancementRunner {
                     )
                 }
                 None => {
-                    // No anchor matched: mid-animation (skip OCR, advance the
-                    // dialogue periodically) or an unanchored static screen
-                    // (fall back to the full OCR classifier).
-                    if self.frame_is_stable()? {
-                        self.detect_ocr_fallback()?
+                    // No anchor matched: the result page (its prompt template
+                    // does not survive a different servant behind it), a
+                    // mid-animation transition (skip OCR, advance the dialogue
+                    // periodically) or an unanchored static screen (fall back to
+                    // the full OCR classifier).
+                    if let Some(screen) = self.probe_result_prompt().map_err(WaitFailure::Fatal)? {
+                        (
+                            screen,
+                            OcrRegionResult {
+                                fragments: Vec::new(),
+                                full_text: String::new(),
+                            },
+                        )
+                    } else if self.frame_is_stable().map_err(WaitFailure::Fatal)? {
+                        self.detect_ocr_fallback().map_err(WaitFailure::Fatal)?
                     } else {
                         if start.elapsed() >= ANIMATION_TIMEOUT {
-                            return Err(format!("{label}等待超时"));
+                            return Err(WaitFailure::Unverifiable(format!(
+                                "{label}等待超时"
+                            )));
                         }
                         if last_tap.elapsed() >= Duration::from_millis(2000) {
-                            self.tap(BOTTOM_TAP, "点击跳过对话")?;
+                            self.tap(BOTTOM_TAP, "点击跳过对话")
+                                .map_err(WaitFailure::Fatal)?;
                             last_tap = Instant::now();
                         }
                         self.settle(300);
@@ -1567,63 +1904,74 @@ impl ServantEnhancementRunner {
                 }
             };
             if done(self, screen, &ocr) {
-                return Ok(());
+                return Ok(Some(screen));
             }
             // A confirmation dialog can sit on top of any of these screens.
             // Match its 决定 button, tap the detected position and wait for it
             // to disappear instead of guessing which dialog it is.
-            if let Some(point) = self.probe_template_point(
-                "enhancement/confirm_decide_button",
-                CONFIRM_DECIDE_REGION,
-                0.80,
-            )? {
-                self.tap(point, "确认对话框")?;
+            if let Some(point) = self
+                .probe_template_point(
+                    "enhancement/confirm_decide_button",
+                    CONFIRM_DECIDE_REGION,
+                    0.80,
+                )
+                .map_err(WaitFailure::Fatal)?
+            {
+                self.tap(point, "确认对话框").map_err(WaitFailure::Fatal)?;
                 self.wait_until_anchor_gone(
                     "确认对话框",
                     "enhancement/confirm_decide_button",
                     CONFIRM_DECIDE_REGION,
                     2000,
-                )?;
+                )
+                .map_err(WaitFailure::Fatal)?;
                 continue;
             }
             match screen {
                 Screen::EnhanceConfirm => {
-                    self.tap(ENHANCE_CONFIRM_DECIDE, "确认强化合成")?;
+                    self.tap(ENHANCE_CONFIRM_DECIDE, "确认强化合成")
+                        .map_err(WaitFailure::Fatal)?;
                     self.wait_until_anchor_gone(
                         "强化确认",
                         "enhancement/dialog_confirm_title",
                         CONFIRM_TITLE_REGION,
                         2000,
-                    )?;
+                    )
+                    .map_err(WaitFailure::Fatal)?;
                     continue;
                 }
                 Screen::GrailConfirm => {
-                    self.tap(GRAIL_CONFIRM_DECIDE, "确认圣杯转临")?;
+                    self.tap(GRAIL_CONFIRM_DECIDE, "确认圣杯转临")
+                        .map_err(WaitFailure::Fatal)?;
                     self.settle(1200);
                     continue;
                 }
                 Screen::Overflow => {
-                    self.tap(OVERFLOW_CLOSE, "关闭溢出提示")?;
+                    self.tap(OVERFLOW_CLOSE, "关闭溢出提示")
+                        .map_err(WaitFailure::Fatal)?;
                     self.settle(700);
                     continue;
                 }
                 Screen::Result => {
-                    self.tap(BOTTOM_TAP, "关闭结果画面")?;
+                    self.tap(BOTTOM_TAP, "关闭结果画面")
+                        .map_err(WaitFailure::Fatal)?;
                     self.wait_until_anchor_gone(
                         "强化结果",
                         "enhancement/result_click_prompt",
                         RESULT_PROMPT_REGION,
                         2500,
-                    )?;
+                    )
+                    .map_err(WaitFailure::Fatal)?;
                     continue;
                 }
                 _ => {}
             }
             if start.elapsed() >= ANIMATION_TIMEOUT {
-                return Err(format!("{label}等待超时"));
+                return Err(WaitFailure::Unverifiable(format!("{label}等待超时")));
             }
             if last_tap.elapsed() >= Duration::from_millis(2000) {
-                self.tap(BOTTOM_TAP, "点击跳过对话")?;
+                self.tap(BOTTOM_TAP, "点击跳过对话")
+                    .map_err(WaitFailure::Fatal)?;
                 last_tap = Instant::now();
             }
             self.settle(500);
