@@ -356,10 +356,11 @@ const ENHANCE_NO_CHANGE_SETTLE: Duration = Duration::from_secs(5);
 /// game is demonstrably back on the main page, so one second guards against a
 /// single misclassified transition frame without keeping the runner there.
 const ENHANCE_RETURN_SETTLE: Duration = Duration::from_secs(1);
-/// Consecutive no-level-change enhancements before the servant is skipped. The
-/// EXP bar is not read, so the count only has to be large enough for the cards
-/// on hand to cover one level.
-const ENHANCE_MAX_NO_CHANGE: u32 = 6;
+/// Log every N consecutive no-level-change enhancements. The runner keeps
+/// enhancing until the game reports no EXP material left (the recommend dialog
+/// popup), so this is a visibility cadence, not a stop condition: high-level
+/// servants fed with 1-3★ fodder legitimately need many batches per level.
+const ENHANCE_NO_CHANGE_LOG_EVERY: u32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Screen {
@@ -1985,22 +1986,27 @@ impl ServantEnhancementRunner {
         }
         if finished_without_change {
             self.no_change_enhances += 1;
-            if self.no_change_enhances > ENHANCE_MAX_NO_CHANGE {
-                let reason = format!(
-                    "连续 {} 次强化后等级未提升（Lv.{before_level}，可能素材不足以升级）",
-                    self.no_change_enhances
-                );
-                self.emit(SCREEN_MAIN, &reason, LogLevel::Warn);
-                return Err(WaitFailure::Unverifiable(reason));
-            }
             self.emit(
                 SCREEN_MAIN,
                 &format!(
-                    "强化完成但等级未变化（Lv.{before_level}），继续强化（第 {}/{} 次）",
-                    self.no_change_enhances, ENHANCE_MAX_NO_CHANGE
+                    "强化完成但等级未变化（Lv.{before_level}），继续强化（已连续第 {} 次）",
+                    self.no_change_enhances
                 ),
                 LogLevel::Info,
             );
+            // No attempt cap: whether a batch was enough for a level depends on
+            // the cards (1-3★ fodder on a 100+ servant needs many batches). The
+            // queue stops when the game reports no EXP material left.
+            if self.no_change_enhances % ENHANCE_NO_CHANGE_LOG_EVERY == 0 {
+                self.emit(
+                    SCREEN_MAIN,
+                    &format!(
+                        "已连续 {} 次强化未提升等级（Lv.{before_level}），素材用尽时会自动停止",
+                        self.no_change_enhances
+                    ),
+                    LogLevel::Warn,
+                );
+            }
             return Ok(());
         }
         if let Some(reason) = stall_reason {
