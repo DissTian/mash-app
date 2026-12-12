@@ -588,6 +588,7 @@ impl Runner {
             }
 
             let assets_dir = self.assets_dir.clone();
+            let mut owner_fallback_failures: u32 = 0;
             loop {
                 let used_full_party_candidates =
                     self.battle.command_card_owner_fallback_to_full_party;
@@ -672,6 +673,19 @@ impl Runner {
                 }
                 if self.is_cancelled() {
                     return Ok(None);
+                }
+                if used_full_party_candidates {
+                    owner_fallback_failures += 1;
+                }
+                if should_degrade_command_card_owner_detection(
+                    used_full_party_candidates,
+                    owner_fallback_failures,
+                ) {
+                    self.emit_warn(
+                        "Attack",
+                        "警告：全队候选仍有指令卡未识别归属，按未识别成员的原卡位继续选卡",
+                    );
+                    break cards;
                 }
                 self.emit("Attack", "指令卡从者未识别，等待卡面稳定后重试");
                 battle_step!(self, "battle.card_settle_wait", thread::sleep(ACTION_DELAY));

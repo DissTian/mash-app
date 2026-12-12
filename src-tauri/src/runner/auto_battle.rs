@@ -238,10 +238,14 @@ pub(crate) fn auto_equipment_skill_plan(strategy: &AutoBattleStrategy) -> Vec<us
 /// Order Change, or control actions. Control actions are scripted on the
 /// Attack screen and interleave with the turn plan, so their presence keeps
 /// the whole scene manual. Everything else hands the turn to the auto system.
+///
+/// Only *real* startup conditions keep a turn manual: the command editor
+/// persists five inert `any/any` card conditions for every scene, so an
+/// empty-looking scene would otherwise never reach the takeover.
 pub(crate) fn grand_turn_has_manual_config(scene: &AdvancedBattleScene, turn_index: usize) -> bool {
     let uses_written_rules = !scene.rules.is_empty() && !uses_advanced_strategy_flow(scene);
     if uses_written_rules
-        || !scene.command_conditions.is_empty()
+        || has_advanced_startup_conditions(scene)
         || scene.grand_auto_order_change == Some(true)
         || !scene.control_actions.is_empty()
     {
@@ -1433,6 +1437,38 @@ mod tests {
         // with the turn plan, so the whole scene stays with the Grand flow.
         assert!(grand_turn_has_manual_config(&scene, 0));
         assert!(grand_turn_has_manual_config(&scene, 4));
+    }
+
+    #[test]
+    fn grand_takeover_ignores_editor_placeholder_command_conditions() {
+        // The command editor fills every scene with five inert `any/any`
+        // conditions; they must not keep an otherwise unconfigured scene away
+        // from the takeover.
+        let placeholders = grand_scene(serde_json::json!({
+            "id": "scene_1",
+            "commandConditions": [
+                {"slot": 0, "servant": "any", "suit": "any"},
+                {"slot": 1, "servant": "any", "suit": "any"},
+                {"slot": 2, "servant": "any", "suit": "any"},
+                {"slot": 3, "servant": "any", "suit": "any"},
+                {"slot": 4, "servant": "any", "suit": "any"},
+            ],
+            "turns": [{"id": "turn_1", "actions": [configured_servant_action()]}],
+        }));
+        assert!(grand_turn_has_manual_config(&placeholders, 0));
+        assert!(!grand_turn_has_manual_config(&placeholders, 1));
+        assert!(!grand_turn_has_manual_config(&placeholders, 4));
+
+        // A suit-only condition is a real startup condition even when the
+        // servant is left as "any".
+        let suit_only = grand_scene(serde_json::json!({
+            "id": "scene_2",
+            "commandConditions": [
+                {"slot": 0, "servant": "any", "suit": "buster"},
+                {"slot": 1, "servant": "any", "suit": "any"},
+            ],
+        }));
+        assert!(grand_turn_has_manual_config(&suit_only, 0));
     }
 
     #[test]
