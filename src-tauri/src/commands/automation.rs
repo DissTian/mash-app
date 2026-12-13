@@ -410,13 +410,22 @@ pub(crate) fn start_battle(app: &crate::ProfileApp, start: BattleStart) -> Resul
             server,
         )?
     };
-    let mystic_code_name = config.mystic_code_id.and_then(|id| {
+    let mystic_code = config.mystic_code_id.and_then(|id| {
         crate::commands::catalog::get_mystic_codes(app.clone())
             .ok()?
             .into_iter()
             .find(|code| code.id == id)
-            .map(|code| code.name)
     });
+    let mystic_code_name = mystic_code.as_ref().map(|code| code.name.clone());
+    config.mystic_code_skill_icons = mystic_code
+        .as_ref()
+        .map(|code| {
+            code.skills
+                .iter()
+                .map(|skill| skill.icon_key.clone().unwrap_or_default())
+                .collect()
+        })
+        .unwrap_or_default();
     let auto_battle = crate::commands::auto_battle::resolve_auto_battle_strategy(
         app,
         config.auto_battle_takeover,

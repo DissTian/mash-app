@@ -197,7 +197,7 @@ const advancedBattleScenesByProject = new Map<string, AdvancedBattleScene[]>();
 
 function defaultAutoBattleStrategy(): AutoBattleStrategy {
   return {
-    skill: { mode: "readyOnly", selected: [], includeMysticCode: false, order: "servantMajor" },
+    skill: { mode: "readyOnly", selected: [], includeMysticCode: false, disabledMysticCodeSkills: [], order: "servantMajor" },
     skillTarget: { mode: "ownerSlot", selectedSlot: null },
     noblePhantasm: { mode: "allReady", maxCount: 3 },
     commandCard: { mode: "sameColor", colorOrder: ["buster", "arts", "quick"] },

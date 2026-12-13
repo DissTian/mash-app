@@ -277,7 +277,7 @@ describe("CommandEditor pagination", () => {
         return [{
           id: "builtin-basic", name: "基础方案", description: "", builtin: true, updatedAt: 0,
           strategy: {
-            skill: { mode: "readyOnly", selected: [], includeMysticCode: false, order: "servantMajor" },
+            skill: { mode: "readyOnly", selected: [], includeMysticCode: false, disabledMysticCodeSkills: [], order: "servantMajor" },
             skillTarget: { mode: "ownerSlot", selectedSlot: null },
             noblePhantasm: { mode: "allReady", maxCount: 3 },
             commandCard: { mode: "sameColor", colorOrder: ["buster", "arts", "quick"] },
@@ -389,8 +389,8 @@ describe("CommandEditor pagination", () => {
       masterFigureMalePath: null, masterFigureFemalePath: null,
       masterFaceMalePath: null, masterFaceFemalePath: null,
       skills: [
-        { id: 1, slot: 1, name: "强化技能", iconPath: null, targetingMode: "noTarget" },
-        { id: 2, slot: 2, name: "恢复技能", iconPath: null, targetingMode: "noTarget" },
+        { id: 1, slot: 1, name: "强化技能", iconKey: null, iconPath: null, targetingMode: "noTarget" },
+        { id: 2, slot: 2, name: "恢复技能", iconKey: null, iconPath: null, targetingMode: "noTarget" },
       ],
     };
     const { container } = renderWithTheme(<CommandEditor projectId="project_1" advancedMode mysticCode={mysticCode}
@@ -434,7 +434,7 @@ describe("CommandEditor pagination", () => {
         masterFigureMalePath: null, masterFigureFemalePath: null,
         masterFaceMalePath: `/codes/${id}/master-face-male.png`,
         masterFaceFemalePath: `/codes/${id}/master-face-female.png`,
-        skills: [{ id: 1, slot: 1, name: "御主礼装技能", iconPath: "/icons/master.png", targetingMode: "needsTarget" }],
+        skills: [{ id: 1, slot: 1, name: "御主礼装技能", iconKey: null, iconPath: "/icons/master.png", targetingMode: "needsTarget" }],
       });
       const actions: PreparationAction[] = [
         { id: "servant", type: "servant", servant: "servant_1", skill: "skill_1", target: "servant_1" },
@@ -1210,7 +1210,7 @@ describe("CommandEditor pagination", () => {
       id: 20, name: "御主礼装", itemMalePath: null, itemFemalePath: null,
       masterFigureMalePath: null, masterFigureFemalePath: null,
       masterFaceMalePath: null, masterFaceFemalePath: null,
-      skills: [{ id: 1, slot: 1, name: "强化技能", iconPath: null, targetingMode: "noTarget" }],
+      skills: [{ id: 1, slot: 1, name: "强化技能", iconKey: null, iconPath: null, targetingMode: "noTarget" }],
     };
     renderWithTheme(<CommandEditor projectId="project_1" advancedMode={mode !== "normal"}
       disableAutoSkillTargetRecognition mysticCode={mysticCode}

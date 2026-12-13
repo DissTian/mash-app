@@ -1,6 +1,9 @@
-import { Box, Checkbox, Flex, Select, Switch, Text } from "@radix-ui/themes";
+import { useState } from "react";
+import { Box, Button, Checkbox, Flex, Select, Switch, Text } from "@radix-ui/themes";
 import { SectionHeading } from "../../components/common/SectionHeading";
+import { convertFileSrc } from "../../tauri";
 import type { AutoBattleStrategy } from "../../types/autoBattle";
+import type { MysticCode } from "../../types/mysticCode";
 import {
   COLOR_LABELS,
   COLOR_OPTIONS,
@@ -13,11 +16,14 @@ import {
   fullColorOrder,
   hasSelectedSkill,
   moveColor,
+  mysticCodeSkillOptions,
   toggleSkillRef,
 } from "./autoBattleModel";
+import { MysticCodeSkillSelectDialog } from "./MysticCodeSkillSelectDialog";
 
 interface Props {
   strategy: AutoBattleStrategy;
+  mysticCodes: MysticCode[];
   disabled: boolean;
   onChange: (next: AutoBattleStrategy) => void;
 }
@@ -109,7 +115,13 @@ function NumberChoice({
 }
 
 /** Strategy form. All edits go through `onChange`; persistence stays in Rust. */
-export function AutoBattleStrategyEditor({ strategy, disabled, onChange }: Props) {
+export function AutoBattleStrategyEditor({
+  strategy,
+  mysticCodes,
+  disabled,
+  onChange,
+}: Props) {
+  const [skillDialogOpen, setSkillDialogOpen] = useState(false);
   const updateSkill = (patch: Partial<AutoBattleStrategy["skill"]>) =>
     onChange({ ...strategy, skill: { ...strategy.skill, ...patch } });
   const updateSkillTarget = (patch: Partial<AutoBattleStrategy["skillTarget"]>) =>
@@ -122,6 +134,11 @@ export function AutoBattleStrategyEditor({ strategy, disabled, onChange }: Props
     onChange({ ...strategy, enemyTarget: { ...strategy.enemyTarget, ...patch } });
 
   const colorOrder = fullColorOrder(strategy.commandCard.colorOrder);
+  const mysticCodeSkills = mysticCodeSkillOptions(mysticCodes);
+  const disabledSkillKeys = strategy.skill.disabledMysticCodeSkills;
+  const selectedSkillOptions = mysticCodeSkills.filter((option) =>
+    disabledSkillKeys.includes(option.iconKey)
+  );
 
   return (
     <Flex direction="column" gap="4" className="auto-battle-editor">
@@ -184,6 +201,65 @@ export function AutoBattleStrategyEditor({ strategy, disabled, onChange }: Props
             aria-label="包含御主礼装技能"
           />
         </Flex>
+        {strategy.skill.includeMysticCode && (
+          <Flex direction="column" gap="2">
+            <Flex align="center" justify="between" gap="4" wrap="wrap" className="auto-battle-row">
+              <Flex direction="column" gap="1" className="auto-battle-row-copy">
+                <Text size="2" weight="bold">
+                  禁用的御主礼装技能
+                </Text>
+                <Text size="1" color="gray">
+                  按技能图标禁用，同一图标的技能一起跳过（勾选「换人」即禁用所有换人）；运行时匹配当前编队配置的御主礼装
+                </Text>
+              </Flex>
+              <Button
+                variant="soft"
+                color="gray"
+                disabled={disabled || mysticCodeSkills.length === 0}
+                aria-label="选择禁用的御主礼装技能"
+                onClick={() => setSkillDialogOpen(true)}
+              >
+                选择技能{disabledSkillKeys.length > 0 ? `（${disabledSkillKeys.length}）` : ""}
+              </Button>
+            </Flex>
+            {mysticCodeSkills.length === 0 ? (
+              <Text size="1" color="gray">
+                未读取到御主礼装技能，请先在资源页下载或更新御主礼装资源。
+              </Text>
+            ) : selectedSkillOptions.length === 0 ? (
+              <Text size="1" color="gray">
+                未禁用技能
+              </Text>
+            ) : (
+              <Flex gap="2" wrap="wrap" className="auto-battle-disabled-skills">
+                {selectedSkillOptions.map((skill) => (
+                  <span
+                    key={skill.iconKey}
+                    className="auto-battle-disabled-skill"
+                    title={`${skill.label}（${skill.codeNames.join("、")}）`}
+                  >
+                    {skill.iconPath ? (
+                      <img src={convertFileSrc(skill.iconPath)} alt="" />
+                    ) : (
+                      <span className="auto-battle-disabled-skill-fallback" aria-hidden>
+                        技
+                      </span>
+                    )}
+                    <span>{skill.label}</span>
+                  </span>
+                ))}
+              </Flex>
+            )}
+            {skillDialogOpen && (
+              <MysticCodeSkillSelectDialog
+                onOpenChange={setSkillDialogOpen}
+                options={mysticCodeSkills}
+                selectedIconKeys={disabledSkillKeys}
+                onConfirm={(iconKeys) => updateSkill({ disabledMysticCodeSkills: iconKeys })}
+              />
+            )}
+          </Flex>
+        )}
       </Box>
 
       <Box className="auto-battle-section">

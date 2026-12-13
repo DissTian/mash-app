@@ -9,7 +9,7 @@ use super::*;
 use crate::adb::Adb;
 use crate::runner::LogLevel;
 use crate::screen::{
-    EnhancementCurrentLevelResult, NormRect, OcrRegionResult, Point, SidecarClient,
+    EnhancementCurrentLevelResult, NormRect, OcrFragment, OcrRegionResult, Point, SidecarClient,
 };
 use crate::touch::{self, TouchBackend};
 use std::sync::atomic::Ordering;
@@ -340,6 +340,11 @@ const NAV_MAX_TICKS: u32 = 70;
 const UNKNOWN_MAX_TICKS: u32 = 16;
 const LEVEL_CONFIRM_INTERVAL: Duration = Duration::from_millis(250);
 const ANIMATION_TIMEOUT: Duration = Duration::from_secs(75);
+/// Upper bound for walking back from a transfer page to the enhancement main
+/// screen after an ascension/grail. The final ascension adds result screens and
+/// its post page carries no readable level message, so a fixed iteration count
+/// was too short; the walk still ends by taking the standard back button.
+const TRANSFER_RETURN_TIMEOUT: Duration = Duration::from_secs(30);
 /// A dimmed or overlaid frame can keep the level line unreadable after an
 /// enhancement. Real queue runs needed around 20-30 s between the tap and the
 /// readable new level, so the stall window stays well above that and only gives
@@ -640,6 +645,36 @@ pub(super) fn grail_wait_done(
             (confirm_seen && settled_grail)
                 || text.contains("无法进行圣杯转临")
                 || text.contains("尚未达到圣杯转临所需的等级")
+        }
+        _ => false,
+    }
+}
+
+/// Terminal state for an ascension animation wait, shared by the direct
+/// ascension flow and the enhancement-result wait.
+///
+/// A finished ascension does not stay on its result page: the game returns to
+/// the 灵基再临 page with the raised cap, a dim 强化 button and usually
+/// `未达到可灵基再临的等级` plus `前往强化从者`. That page must end the wait so
+/// the caller can walk back to the enhancement main screen and keep levelling
+/// the servant; otherwise the wait keeps polling until `ANIMATION_TIMEOUT`.
+///
+/// `action_started` records that the wait already saw the confirmation,
+/// animation or a result page, and `settled_ascension` that the page is still
+/// with a dim 强化 button. The two together end the wait even when the page's
+/// message cannot be read, while a still pre-ascension page (bright button) or
+/// a frame captured under the confirmation scrim cannot end it early.
+pub(super) fn ascension_wait_done(
+    screen: Screen,
+    text: &str,
+    action_started: bool,
+    settled_ascension: bool,
+) -> bool {
+    match screen {
+        Screen::Ascension => {
+            text.contains("未达到可灵基再临的等级")
+                || text.contains("无法进行灵基再临")
+                || (action_started && settled_ascension)
         }
         _ => false,
     }
@@ -1421,6 +1456,19 @@ impl ServantEnhancementRunner {
                                 LogLevel::Info,
                             );
                             self.navigate(GRAIL_ENTRY, "前往圣杯转临")?;
+                            // The new page fades in over the previous one; the
+                            // next loop iteration could still read the fading
+                            // main screen and route its 强化 tap into the grail
+                            // flow. Wait for the grail page's own title first.
+                            self.wait_for_template(
+                                "圣杯转临界面",
+                                "enhancement/grail_title",
+                                GRAIL_TITLE_REGION,
+                                PROBE_TIMEOUT_MS,
+                            )?;
+                            // Let the fade finish: a half-faded page still has a
+                            // dim 强化 button and would be reported as not ready.
+                            self.settle(500);
                             if let Some(reason) = self.handle_grail(target)? {
                                 return Ok(EntryOutcome::Skipped(reason));
                             }
@@ -1439,6 +1487,20 @@ impl ServantEnhancementRunner {
                                 LogLevel::Info,
                             );
                             self.navigate(ASCENSION_ENTRY, "前往灵基再临")?;
+                            // Same transition guard as the grail route: a
+                            // fading frame still matches the old main-screen
+                            // title while the ascension button is already
+                            // bright, which made the loop tap 强化 as an
+                            // enhancement and wait forever for a result.
+                            self.wait_for_template(
+                                "灵基再临界面",
+                                "enhancement/ascension_title",
+                                ASCENSION_TITLE_REGION,
+                                PROBE_TIMEOUT_MS,
+                            )?;
+                            // Let the fade finish: a half-faded page still has a
+                            // dim 强化 button and would be reported as not ready.
+                            self.settle(500);
                             if let Some(reason) = self.handle_ascension(target)? {
                                 return Ok(EntryOutcome::Skipped(reason));
                             }
@@ -1560,7 +1622,11 @@ impl ServantEnhancementRunner {
             &format!("{} 灵基再临按钮未亮", target.name_cn),
             LogLevel::Info,
         );
-        Ok(Some("灵基再临按钮未亮".into()))
+        let frame = self
+            .capture_stuck_frame("ascension-not-ready")
+            .map(|path| format!("（已保存画面：{path}）"))
+            .unwrap_or_default();
+        Ok(Some(format!("灵基再临按钮未亮{frame}")))
     }
 
     fn handle_grail(
@@ -1917,9 +1983,13 @@ impl ServantEnhancementRunner {
         let mut last_screen: Option<Screen> = None;
         let mut unchanged_since: Option<Instant> = None;
         let mut saw_other_screen = false;
+        // Set once the wait saw the confirmation, animation or a result page,
+        // proving the tapped action really started. Only then may the still
+        // dim page fallback below end the wait.
+        let mut action_started = false;
         let mut finished_without_change = false;
         let screen = self
-            .wait_for_animation("强化动画", |runner, screen, _ocr| {
+            .wait_for_animation("强化动画", |runner, screen, ocr| {
                 if last_screen != Some(screen) {
                     runner.emit(
                         SCREEN_MAIN,
@@ -1973,7 +2043,27 @@ impl ServantEnhancementRunner {
                             EnhanceProgress::Cancelled => false,
                         }
                     }
+                    // The 强化 tap can land on the ascension/grail page when
+                    // the page detection was made on a transition frame: the
+                    // button is bright there while the level line no longer
+                    // reads. The game then runs the ascension/grail flow and
+                    // there is no enhancement result to wait for; end the wait
+                    // so the caller re-reads the level and walks back to the
+                    // enhancement main screen instead of polling until
+                    // ANIMATION_TIMEOUT.
+                    Screen::Ascension | Screen::Grail => {
+                        saw_other_screen = true;
+                        unchanged_since = None;
+                        let text = normalize_text(&ocr.full_text);
+                        let settled = runner.settled_transfer_page();
+                        if screen == Screen::Ascension {
+                            ascension_wait_done(screen, &text, action_started, settled)
+                        } else {
+                            grail_wait_done(screen, &text, action_started, settled)
+                        }
+                    }
                     _ => {
+                        action_started = true;
                         saw_other_screen = true;
                         unchanged_since = None;
                         false
@@ -1983,6 +2073,13 @@ impl ServantEnhancementRunner {
             .unwrap_or(Screen::Unknown);
         if self.is_cancelled() {
             return Ok(());
+        }
+        if screen == Screen::Ascension || screen == Screen::Grail {
+            self.emit(
+                SCREEN_MAIN,
+                "强化等待：画面进入灵基再临/圣杯转临，返回强化主界面重新判断",
+                LogLevel::Warn,
+            );
         }
         if finished_without_change {
             self.no_change_enhances += 1;
@@ -2040,38 +2137,93 @@ impl ServantEnhancementRunner {
         Ok(())
     }
 
-    /// After an ascension/grail result, close the result overlay and walk back
-    /// to the enhancement main screen. Returns only when the main screen is
-    /// actually detected, so the caller re-reads the level instead of guessing
-    /// completion from a transition frame.
+    /// After an ascension/grail result, close the result overlays and walk back
+    /// to the enhancement main screen. The final ascension adds result screens
+    /// and leaves a page without the readable level message, so the walk is
+    /// bounded by time instead of a couple of detections: first the fixed
+    /// `前往强化从者` point, then the same label located by OCR, and finally the
+    /// standard 返回强化菜单 button; the main loop re-enters 从者强化 from there.
     fn return_to_enhance_main(&mut self) -> Result<(), String> {
-        for _ in 0..4 {
+        let deadline = Instant::now() + TRANSFER_RETURN_TIMEOUT;
+        let mut servant_taps = 0_u32;
+        while Instant::now() < deadline {
             if self.is_cancelled() {
                 return Ok(());
             }
             let (screen, _) = self.detect()?;
             match screen {
                 Screen::Main => return Ok(()),
+                // The back button below already left the transfer page; the
+                // main loop re-enters 从者强化 from the strengthen menu.
+                Screen::EnhanceMenu | Screen::HomeOpen | Screen::HomeClosed => return Ok(()),
                 Screen::Result | Screen::Overflow => self.handle_result_screen(screen)?,
-                Screen::Ascension => {
-                    self.navigate(ASCENSION_BACK_TO_SERVANT, "返回强化从者")?
+                Screen::Ascension | Screen::Grail => {
+                    servant_taps += 1;
+                    if servant_taps <= 2 {
+                        let point = if screen == Screen::Ascension {
+                            ASCENSION_BACK_TO_SERVANT
+                        } else {
+                            GRAIL_BACK_TO_SERVANT
+                        };
+                        self.navigate(point, "返回强化从者")?;
+                    } else if servant_taps == 3 {
+                        // The button can sit elsewhere on the post-final-
+                        // ascension page; locate its label before giving up.
+                        self.emit(
+                            SCREEN_ASCENSION,
+                            "灵基再临后固定按钮未回到强化界面，按文字定位「前往强化从者」",
+                            LogLevel::Warn,
+                        );
+                        match self.find_text_point("前往强化从者")? {
+                            Some(point) => self.navigate(point, "返回强化从者")?,
+                            None => {
+                                self.emit(
+                                    SCREEN_ASCENSION,
+                                    "灵基再临后未找到「前往强化从者」，返回强化菜单重新进入",
+                                    LogLevel::Warn,
+                                );
+                                self.navigate(TOP_LEFT_BACK, "返回强化菜单")?;
+                                return Ok(());
+                            }
+                        }
+                    } else {
+                        self.emit(
+                            SCREEN_ASCENSION,
+                            "灵基再临后仍停留在转临页，返回强化菜单重新进入",
+                            LogLevel::Warn,
+                        );
+                        self.navigate(TOP_LEFT_BACK, "返回强化菜单")?;
+                        return Ok(());
+                    }
                 }
-                Screen::Grail => self.navigate(GRAIL_BACK_TO_SERVANT, "返回强化从者")?,
                 _ => self.settle(300),
             }
         }
         Ok(())
     }
 
+    /// Locate a UI label anywhere on the current frame and return its centre.
+    /// Only used by the bounded transfer-page walk, where the fixed points are
+    /// no longer trustworthy; a full-frame OCR costs a few seconds.
+    fn find_text_point(&mut self, label: &str) -> Result<Option<Point>, String> {
+        let ocr = self
+            .sidecar()
+            .ocr_region(None, FULL_SCREEN)
+            .map_err(|err| format!("识别「{label}」失败: {err}"))?;
+        Ok(text_point(&ocr.fragments, label))
+    }
+
     fn wait_for_ascension_result(&mut self) -> Result<(), String> {
-        self.wait_for_animation("灵基再临动画", |_runner, screen, ocr| {
+        let mut action_started = false;
+        self.wait_for_animation("灵基再临动画", |runner, screen, ocr| {
             let text = normalize_text(&ocr.full_text);
+            if screen != Screen::Ascension {
+                action_started = true;
+            }
+            let settled = screen == Screen::Ascension && runner.settled_transfer_page();
             matches!(screen, Screen::Result | Screen::Main)
-                || (screen == Screen::Ascension
-                    && (text.contains("未达到可灵基再临的等级")
-                        || text.contains("无法进行灵基再临")))
-                || (screen == Screen::Grail
-                    && text.contains("尚未达到圣杯转临所需的等级"))
+                || ascension_wait_done(screen, &text, action_started, settled)
+                || (screen == Screen::Grail && text.contains("尚未达到圣杯转临所需的等级"))
         })
         .map(|_| ())
         .map_err(wait_failure_message)
@@ -2086,13 +2238,30 @@ impl ServantEnhancementRunner {
             // instead of staying on the result page, with a dim 强化 button
             // because the servant is below the raised cap. Only a still frame
             // counts, so a frame captured mid-animation cannot end the wait.
-            let settled_grail = screen == Screen::Grail
-                && !runner.button_is_bright().unwrap_or(true)
-                && runner.frame_is_stable().unwrap_or(false);
+            let settled_grail = screen == Screen::Grail && runner.settled_transfer_page();
             grail_wait_done(screen, &text, confirm_seen, settled_grail)
         })
         .map(|_| ())
         .map_err(wait_failure_message)
+    }
+
+    /// The ascension/grail page came back still, with a dim 强化 button and no
+    /// confirmation dialog on top. This is the non-OCR completion signal for
+    /// the page left behind by a finished transfer: the confirmation dialog
+    /// dims the page the same way, so its 决定 button must be absent.
+    fn settled_transfer_page(&mut self) -> bool {
+        if self.button_is_bright().unwrap_or(true) {
+            return false;
+        }
+        let no_dialog = matches!(
+            self.probe_template_point(
+                "enhancement/confirm_decide_button",
+                CONFIRM_DECIDE_REGION,
+                0.80,
+            ),
+            Ok(None)
+        );
+        no_dialog && self.frame_is_stable().unwrap_or(false)
     }
 
     /// Poll while the long servant dialogue plays. Periodic centre taps advance
@@ -2907,6 +3076,30 @@ fn normalize_text(text: &str) -> String {
         .chars()
         .filter(|ch| !ch.is_whitespace())
         .collect()
+}
+
+/// Centre of the first confident OCR fragment containing `label`.
+///
+/// The post-ascension page after the *final* ascension is not anchored by the
+/// `未达到可灵基再临的等级` message (there is no further stage), and its
+/// `前往强化从者` button can sit at a slightly different place, so the runner
+/// locates the label itself instead of trusting a fixed point.
+pub(super) fn text_point(fragments: &[OcrFragment], label: &str) -> Option<Point> {
+    let needle = normalize_text(label);
+    if needle.is_empty() {
+        return None;
+    }
+    fragments
+        .iter()
+        .filter(|fragment| fragment.ocr_confidence >= 0.8)
+        .find_map(|fragment| {
+            normalize_text(&fragment.text).contains(&needle).then(|| {
+                Point::new(
+                    fragment.region.x + fragment.region.w / 2.0,
+                    fragment.region.y + fragment.region.h / 2.0,
+                )
+            })
+        })
 }
 
 pub(super) fn filter_class_point(class_name: &str) -> Option<Point> {

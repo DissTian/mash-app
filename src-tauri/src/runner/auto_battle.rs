@@ -222,12 +222,32 @@ pub(crate) fn auto_enemy_target_for(strategy: &AutoBattleStrategy) -> Option<Str
     }
 }
 
-/// 0-based mystic-code skill slots, or empty when the profile disables them.
-pub(crate) fn auto_equipment_skill_plan(strategy: &AutoBattleStrategy) -> Vec<usize> {
+/// 0-based mystic-code skill slots, or an empty plan when the profile
+/// disables them entirely. `equipped_icons` holds the equipped mystic
+/// code's icon keys in slot order; positions whose icon is disabled by the
+/// profile are skipped. An unknown/empty icon key keeps that slot enabled so
+/// a missing catalog degrades to the previous behavior.
+pub(crate) fn auto_equipment_skill_plan(
+    strategy: &AutoBattleStrategy,
+    equipped_icons: &[String],
+) -> Vec<usize> {
     if !strategy.skill.include_mystic_code || strategy.skill.mode == SkillUseMode::Off {
         return Vec::new();
     }
-    (0..3).collect()
+    (0..3)
+        .filter(|slot| {
+            let icon = equipped_icons
+                .get(*slot)
+                .map(String::as_str)
+                .unwrap_or_default();
+            icon.is_empty()
+                || !strategy
+                    .skill
+                    .disabled_mystic_code_skills
+                    .iter()
+                    .any(|disabled| disabled == icon)
+        })
+        .collect()
 }
 
 /// Whether one Grand turn still carries manual configuration.
@@ -542,7 +562,7 @@ impl Runner {
             return Ok(true);
         };
         let plan = auto_skill_plan(&strategy);
-        let equipment = auto_equipment_skill_plan(&strategy);
+        let equipment = auto_equipment_skill_plan(&strategy, &self.config.mystic_code_skill_icons);
         if plan.is_empty() && equipment.is_empty() {
             return Ok(true);
         }
@@ -1225,11 +1245,39 @@ mod tests {
     #[test]
     fn mystic_code_skills_follow_the_include_switch() {
         let mut strategy = strategy();
-        assert!(auto_equipment_skill_plan(&strategy).is_empty());
+        assert!(auto_equipment_skill_plan(&strategy, &[]).is_empty());
         strategy.skill.include_mystic_code = true;
-        assert_eq!(auto_equipment_skill_plan(&strategy), vec![0, 1, 2]);
+        assert_eq!(auto_equipment_skill_plan(&strategy, &[]), vec![0, 1, 2]);
         strategy.skill.mode = SkillUseMode::Off;
-        assert!(auto_equipment_skill_plan(&strategy).is_empty());
+        assert!(auto_equipment_skill_plan(&strategy, &[]).is_empty());
+    }
+
+    #[test]
+    fn mystic_code_plan_skips_disabled_icon_slots() {
+        let mut strategy = strategy();
+        strategy.skill.include_mystic_code = true;
+        let equipped = [
+            "skill_00300".to_string(),
+            "skill_00704".to_string(),
+            "skill_00600".to_string(),
+        ];
+        assert_eq!(
+            auto_equipment_skill_plan(&strategy, &equipped),
+            vec![0, 1, 2]
+        );
+
+        strategy.skill.disabled_mystic_code_skills = vec!["skill_00704".into()];
+        assert_eq!(auto_equipment_skill_plan(&strategy, &equipped), vec![0, 2]);
+
+        strategy.skill.disabled_mystic_code_skills = vec![
+            "skill_00300".into(),
+            "skill_00704".into(),
+            "skill_00600".into(),
+        ];
+        assert!(auto_equipment_skill_plan(&strategy, &equipped).is_empty());
+
+        // Without catalog icon keys the plan keeps every slot.
+        assert_eq!(auto_equipment_skill_plan(&strategy, &[]), vec![0, 1, 2]);
     }
 
     fn empty_turn() -> BattleTurn {

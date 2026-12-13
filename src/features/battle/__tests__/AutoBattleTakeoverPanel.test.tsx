@@ -14,7 +14,7 @@ const PROFILES: AutoBattleProfile[] = [
     builtin: true,
     updatedAt: 0,
     strategy: {
-      skill: { mode: "readyOnly", selected: [], includeMysticCode: false, order: "servantMajor" },
+      skill: { mode: "readyOnly", selected: [], includeMysticCode: false, disabledMysticCodeSkills: [], order: "servantMajor" },
       skillTarget: { mode: "ownerSlot", selectedSlot: null },
       noblePhantasm: { mode: "allReady", maxCount: 3 },
       commandCard: { mode: "sameColor", colorOrder: ["buster", "arts", "quick"] },
@@ -29,7 +29,7 @@ const PROFILES: AutoBattleProfile[] = [
     builtin: false,
     updatedAt: 10,
     strategy: {
-      skill: { mode: "off", selected: [], includeMysticCode: false, order: "servantMajor" },
+      skill: { mode: "off", selected: [], includeMysticCode: false, disabledMysticCodeSkills: [], order: "servantMajor" },
       skillTarget: { mode: "ownerSlot", selectedSlot: null },
       noblePhantasm: { mode: "off", maxCount: 3 },
       commandCard: { mode: "leftmost", colorOrder: ["buster", "arts", "quick"] },

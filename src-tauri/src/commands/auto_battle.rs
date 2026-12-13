@@ -423,6 +423,7 @@ mod tests {
                     mode: SkillUseMode::Off,
                     selected: Vec::new(),
                     include_mystic_code: false,
+                    disabled_mystic_code_skills: Vec::new(),
                     order: SkillOrder::ServantMajor,
                 },
                 ..AutoBattleStrategy::default()

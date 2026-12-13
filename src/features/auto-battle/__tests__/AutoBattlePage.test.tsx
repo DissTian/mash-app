@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { invoke } from "@tauri-apps/api/core";
 import { renderWithTheme } from "../../../test/renderWithTheme";
 import type { AutoBattleProfile } from "../../../types/autoBattle";
+import type { MysticCode } from "../../../types/mysticCode";
 import { AutoBattlePage } from "../AutoBattlePage";
 
 function strategy() {
@@ -12,6 +13,7 @@ function strategy() {
       mode: "readyOnly" as const,
       selected: [],
       includeMysticCode: false,
+      disabledMysticCodeSkills: [],
       order: "servantMajor" as const,
     },
     skillTarget: { mode: "ownerSlot" as const, selectedSlot: null },
@@ -53,8 +55,41 @@ const USER: AutoBattleProfile = {
 
 let profiles: AutoBattleProfile[] = [];
 
+const MYSTIC_CODES: MysticCode[] = [
+  {
+    id: 20,
+    name: "魔术礼装·迦勒底战斗服",
+    itemMalePath: null,
+    itemFemalePath: null,
+    masterFigureMalePath: null,
+    masterFigureFemalePath: null,
+    masterFaceMalePath: null,
+    masterFaceFemalePath: null,
+    skills: [
+      { id: 1, slot: 1, name: "全体强化", iconKey: "skill_00300", iconPath: null, targetingMode: "noTarget" },
+      { id: 2, slot: 2, name: "Gandr", iconKey: "skill_00508", iconPath: null, targetingMode: "needsTarget" },
+      { id: 3, slot: 3, name: "Order Change", iconKey: "skill_00704", iconPath: null, targetingMode: "orderChange" },
+    ],
+  },
+  {
+    id: 210,
+    name: "决战用迦勒底制服",
+    itemMalePath: null,
+    itemFemalePath: null,
+    masterFigureMalePath: null,
+    masterFigureFemalePath: null,
+    masterFaceMalePath: null,
+    masterFaceFemalePath: null,
+    skills: [
+      { id: 4, slot: 1, name: "决战强化", iconKey: "skill_00300", iconPath: null, targetingMode: "noTarget" },
+      { id: 5, slot: 2, name: "前线回复", iconKey: "skill_00600", iconPath: null, targetingMode: "noTarget" },
+      { id: 6, slot: 3, name: "Order Change", iconKey: "skill_00704", iconPath: null, targetingMode: "orderChange" },
+    ],
+  },
+];
+
 function renderPage() {
-  renderWithTheme(<AutoBattlePage onBack={vi.fn()} />);
+  renderWithTheme(<AutoBattlePage onBack={vi.fn()} mysticCodes={MYSTIC_CODES} />);
 }
 
 beforeEach(() => {
@@ -149,6 +184,34 @@ describe("AutoBattlePage", () => {
       "aria-pressed",
       "true"
     );
+  });
+
+  it("saves a disabled mystic-code skill selected by icon", async () => {
+    renderPage();
+    await screen.findByRole("button", { name: "方案 基础方案" });
+    const user = userEvent.setup();
+
+    await user.click(screen.getByRole("switch", { name: "包含御主礼装技能" }));
+    await user.click(screen.getByRole("button", { name: "选择禁用的御主礼装技能" }));
+    await user.click(await screen.findByRole("option", { name: "换人 / Order Change" }));
+    await user.click(screen.getByRole("button", { name: "确定" }));
+    await user.click(screen.getByRole("button", { name: "保存方案" }));
+
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith(
+        "save_auto_battle_profile",
+        expect.objectContaining({
+          profile: expect.objectContaining({
+            strategy: expect.objectContaining({
+              skill: expect.objectContaining({
+                includeMysticCode: true,
+                disabledMysticCodeSkills: ["skill_00704"],
+              }),
+            }),
+          }),
+        })
+      );
+    });
   });
 
   it("deletes a user profile after confirmation", async () => {

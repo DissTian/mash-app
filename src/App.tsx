@@ -1207,7 +1207,7 @@ function App({
               onOpenBench={featureToggles.bench ? handleOpenBench : undefined}
             />
           ) : view === "autoBattle" && featureToggles.autoBattle ? (
-            <AutoBattlePage onBack={handleOpenHome} />
+            <AutoBattlePage onBack={handleOpenHome} mysticCodes={mysticCodes} />
           ) : view === "battle" ? (
             <BattlePage
               projects={projects}

@@ -9,6 +9,7 @@ import type {
   SkillTargetMode,
   SkillUseMode,
 } from "../../types/autoBattle";
+import type { MysticCode } from "../../types/mysticCode";
 
 /** Presentation-only option lists; validation and defaults stay in Rust. */
 
@@ -117,6 +118,48 @@ export function hasSelectedSkill(
   return strategy.skill.selected.some(
     (entry) => entry.servantSlot === servantSlot && entry.skillSlot === skillSlot
   );
+}
+
+export interface MysticCodeSkillOption {
+  iconKey: string;
+  iconPath: string | null;
+  /** Group label; Order Change is named explicitly so 换人 is easy to find. */
+  label: string;
+  codeNames: string[];
+}
+
+/**
+ * Group catalog skills by icon. Disabling one option disables every skill
+ * that shares the icon, which is how a single "换人" entry covers all
+ * mystic codes carrying Order Change.
+ */
+export function mysticCodeSkillOptions(codes: MysticCode[]): MysticCodeSkillOption[] {
+  const groups = new Map<
+    string,
+    { iconPath: string | null; names: string[]; codeNames: string[]; orderChange: boolean }
+  >();
+  for (const code of codes) {
+    for (const skill of code.skills) {
+      if (!skill.iconKey) continue;
+      const group = groups.get(skill.iconKey) ?? {
+        iconPath: null,
+        names: [],
+        codeNames: [],
+        orderChange: false,
+      };
+      group.iconPath ??= skill.iconPath;
+      if (!group.names.includes(skill.name)) group.names.push(skill.name);
+      if (!group.codeNames.includes(code.name)) group.codeNames.push(code.name);
+      group.orderChange ||= skill.targetingMode === "orderChange";
+      groups.set(skill.iconKey, group);
+    }
+  }
+  return [...groups.entries()].map(([iconKey, group]) => ({
+    iconKey,
+    iconPath: group.iconPath,
+    label: group.orderChange ? "换人 / Order Change" : group.names.join(" / "),
+    codeNames: group.codeNames,
+  }));
 }
 
 /** One-line summary shown under each profile name. */

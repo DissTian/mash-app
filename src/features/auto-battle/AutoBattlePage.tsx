@@ -13,6 +13,7 @@ import {
 } from "./autoBattleApi";
 import { AutoBattleStrategyEditor } from "./AutoBattleStrategyEditor";
 import { cloneProfile, describeStrategy } from "./autoBattleModel";
+import type { MysticCode } from "../../types/mysticCode";
 
 interface ConfirmState {
   kind: "delete" | "reset";
@@ -22,9 +23,10 @@ interface ConfirmState {
 
 interface AutoBattlePageProps {
   onBack: () => void;
+  mysticCodes: MysticCode[];
 }
 
-export function AutoBattlePage({ onBack }: AutoBattlePageProps) {
+export function AutoBattlePage({ onBack, mysticCodes }: AutoBattlePageProps) {
   const [profiles, setProfiles] = useState<AutoBattleProfile[] | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [draft, setDraft] = useState<AutoBattleProfile | null>(null);
@@ -246,6 +248,7 @@ export function AutoBattlePage({ onBack }: AutoBattlePageProps) {
 
                 <AutoBattleStrategyEditor
                   strategy={draft.strategy}
+                  mysticCodes={mysticCodes}
                   disabled={busy}
                   onChange={(strategy) => setDraft({ ...draft, strategy })}
                 />

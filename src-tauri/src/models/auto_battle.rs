@@ -101,6 +101,11 @@ pub struct SkillStrategy {
     /// targets, so the basic profile leaves them off by default.
     #[serde(default)]
     pub include_mystic_code: bool,
+    /// Mystic-code skill icon keys (for example `skill_00704`) that the
+    /// runner must not use. Skills sharing one icon are disabled together,
+    /// so one entry can cover every Order Change skill in the catalog.
+    #[serde(default)]
+    pub disabled_mystic_code_skills: Vec<String>,
     #[serde(default)]
     pub order: SkillOrder,
 }
@@ -111,6 +116,7 @@ impl Default for SkillStrategy {
             mode: SkillUseMode::ReadyOnly,
             selected: Vec::new(),
             include_mystic_code: false,
+            disabled_mystic_code_skills: Vec::new(),
             order: SkillOrder::ServantMajor,
         }
     }
@@ -307,9 +313,21 @@ pub fn normalize_auto_battle_profile(mut profile: AutoBattleProfile) -> AutoBatt
     profile.name = profile.name.trim().to_string();
     profile.description = profile.description.trim().to_string();
     profile.strategy.skill.selected = dedupe_skill_refs(&profile.strategy.skill.selected);
+    profile.strategy.skill.disabled_mystic_code_skills =
+        dedupe_icon_keys(&profile.strategy.skill.disabled_mystic_code_skills);
     profile.strategy.command_card.color_order =
         dedupe_colors(&profile.strategy.command_card.color_order);
     profile
+}
+
+fn dedupe_icon_keys(keys: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    keys.iter()
+        .map(|key| key.trim())
+        .filter(|key| !key.is_empty())
+        .filter(|key| seen.insert((*key).to_string()))
+        .map(ToString::to_string)
+        .collect()
 }
 
 fn dedupe_skill_refs(refs: &[SkillSlotRef]) -> Vec<SkillSlotRef> {
@@ -418,6 +436,11 @@ mod tests {
         assert_eq!(profile.strategy.skill.mode, SkillUseMode::ReadyOnly);
         assert_eq!(profile.strategy.skill.order, SkillOrder::ServantMajor);
         assert!(!profile.strategy.skill.include_mystic_code);
+        assert!(profile
+            .strategy
+            .skill
+            .disabled_mystic_code_skills
+            .is_empty());
         assert_eq!(
             profile.strategy.skill_target.mode,
             SkillTargetMode::OwnerSlot
@@ -492,10 +515,20 @@ mod tests {
             CommandCardColor::Arts,
             CommandCardColor::Buster,
         ];
+        profile.strategy.skill.disabled_mystic_code_skills = vec![
+            " skill_00704 ".into(),
+            "skill_00704".into(),
+            String::new(),
+            "skill_00600".into(),
+        ];
         let normalized = normalize_auto_battle_profile(profile);
         assert_eq!(normalized.name, "我的方案");
         assert_eq!(normalized.description, "说明");
         assert_eq!(normalized.strategy.skill.selected.len(), 2);
+        assert_eq!(
+            normalized.strategy.skill.disabled_mystic_code_skills,
+            vec!["skill_00704", "skill_00600"]
+        );
         assert_eq!(
             normalized.strategy.command_card.color_order,
             vec![CommandCardColor::Arts, CommandCardColor::Buster]

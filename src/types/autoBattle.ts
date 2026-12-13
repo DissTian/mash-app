@@ -24,6 +24,11 @@ export interface SkillStrategy {
   selected: SkillSlotRef[];
   /** Includes mystic-code skills after servant skills. Off in the basic profile. */
   includeMysticCode: boolean;
+  /**
+   * Mystic-code skill icon keys (for example `skill_00704`) the runner must
+   * skip. Skills sharing one icon are disabled together.
+   */
+  disabledMysticCodeSkills: string[];
   order: SkillOrder;
 }
 

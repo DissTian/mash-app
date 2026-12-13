@@ -275,6 +275,11 @@ pub struct RunConfig {
     /// the outfit icon in the lower-left corner before starting the quest.
     #[serde(default)]
     pub mystic_code_id: Option<u32>,
+    /// Icon keys (`skill_00704`) of the equipped mystic code's skills, in
+    /// slot order. Auto-battle profiles disable skills by icon; an empty
+    /// list means the catalog was unavailable and nothing is skipped.
+    #[serde(skip)]
+    pub mystic_code_skill_icons: Vec<String>,
     /// Desired party slot order, e.g. [2,0,1,3,4,5]. None = don't reorder.
     pub party_order: Option<Vec<u32>>,
     /// Class filter to tap in the support list (e.g. "Caster").
@@ -482,6 +487,7 @@ impl RunConfig {
             auto_battle_takeover: false,
             auto_battle_profile_id: None,
             mystic_code_id: project.mystic_code_id,
+            mystic_code_skill_icons: Vec::new(),
             party_order: None,
             support_class_filter: None,
             support_class_filter_mode: Default::default(),

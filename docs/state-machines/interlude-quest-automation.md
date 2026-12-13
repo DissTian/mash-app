@@ -78,5 +78,6 @@
 ## 识别资源
 
 - `cv.json` 新增 `Main`、`ChaldeaGate`、`InterludeQuest`、`InterludeStage`、三种确认弹窗、三种编队弹窗、`FormationEditor`、`TeamConfirmInterlude`、`Dialog`、`DialogSkipConfirm`、`BattleContinue`、`RetreatNotice`、`CharmConfirm`。
+- `Main` 的 `detect` 是两个候选锚点（`templateOptions`）：右上角「终端」`main/text_terminal`，以及同一位置在活动期间显示的「活动报酬」`main/button_event_reward`（国服会用活动报酬按钮占掉终端的位置，只认终端时主界面会被判成未知画面，导航和舞台恢复都会卡住）。两个锚点都在右上角同一区域，判定结果一致。
 - 模板目录 `servers/cn/templates/interlude/`、`servers/cn/templates/main/`，均按 1920×1080 采集并设置 `templateReferenceWidth: 1920`（共享模板沿用 2560 参考）。
-- 离线测试：`sidecar/cv-code/tests/test_cv.py` 使用 `tests/test_data/interlude/` 的 960×540 截图验证行识别、列表检测、剧情选项定位和跳过确认。
+- 离线测试：`sidecar/cv-code/tests/test_cv.py` 使用 `tests/test_data/interlude/` 的 960×540 截图验证行识别、列表检测、剧情选项定位和跳过确认；`tests/test_data/screenshots/main_event_reward_cn.png`、`main_terminal_cn.png` 在 1280/1920/2560 三种宽度下验证两种主界面锚点都能识别为 `Main`。

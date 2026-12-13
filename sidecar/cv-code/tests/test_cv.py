@@ -90,12 +90,24 @@ def _rank_up_quest_fixture(filename: str) -> np.ndarray:
     return image
 
 
-def _load_friend_request_assets():
+def _load_cn_bundled_detection_assets():
+    """Load the shipped CN templates and merged config exactly as the sidecar does."""
     resources = Path(__file__).resolve().parents[3] / "src-tauri/resources/servers"
     mash_cv._load_templates(str(resources / "shared/templates"), key_prefix="shared")
     mash_cv._load_templates(str(resources / "cn/templates"), append=True)
     mash_cv._load_config(str(resources / "shared/cv.json"))
     mash_cv._load_config(str(resources / "cn/cv.json"), merge=True)
+
+
+def _load_friend_request_assets():
+    _load_cn_bundled_detection_assets()
+
+
+def _screenshot_fixture(filename: str) -> np.ndarray:
+    path = Path(__file__).with_name("test_data") / "screenshots" / filename
+    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    assert image is not None
+    return image
 
 
 @pytest.mark.parametrize("size", ((2560, 1440), (1920, 1080), (1280, 720)))
@@ -202,6 +214,40 @@ def test_cn_unscoped_detection_recognizes_rank_up_quest_with_bundled_config(file
 
     assert result["screen"] == "RankUpQuest"
     assert result["score"] >= 0.8
+
+
+@pytest.mark.parametrize("size", ((1280, 720), (1920, 1080), (2560, 1440)))
+def test_cn_main_detection_accepts_the_event_reward_button_in_place_of_terminal(size):
+    """2026-12 CN draws「活动报酬」into the top-right slot that otherwise holds「终端」.
+
+    The reward button covers the ``main/text_terminal`` anchor, so the main
+    screen used to be reported as ``Unknown`` for as long as the event offered
+    rewards — the interlude flow then never left its initial navigation phase
+    (「等待识别画面」) and its stage recovery failed on「点击终端后未回到主界面」.
+    """
+    _load_cn_bundled_detection_assets()
+    image = _screenshot_fixture("main_event_reward_cn.png")
+    if (image.shape[1], image.shape[0]) != size:
+        image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+
+    result = mash_cv._detect_screen(image)
+
+    assert result["screen"] == "Main"
+    assert result["score"] >= 0.86
+
+
+@pytest.mark.parametrize("size", ((1280, 720), (1920, 1080), (2560, 1440)))
+def test_cn_main_detection_still_accepts_the_terminal_anchor(size):
+    """Without an active event the main screen keeps the「终端」anchor."""
+    _load_cn_bundled_detection_assets()
+    image = _screenshot_fixture("main_terminal_cn.png")
+    if (image.shape[1], image.shape[0]) != size:
+        image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+
+    result = mash_cv._detect_screen(image)
+
+    assert result["screen"] == "Main"
+    assert result["score"] >= 0.72
 
 
 @pytest.mark.parametrize("size", ((2560, 1440), (1920, 1080)))

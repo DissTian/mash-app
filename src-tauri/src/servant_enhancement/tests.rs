@@ -1,8 +1,8 @@
 use super::runner::{
-    classify_screen, current_level_from_result, decide_main_action, enhance_progress,
-    filter_class_point, grail_wait_done, main_shows_empty_selection, parse_bare_level,
-    level_reached_cap, read_level_from_ocr, recommends_no_material,
-    resolve_current_level_reads, resolve_level_reuse, wait_outcome,
+    ascension_wait_done, classify_screen, current_level_from_result, decide_main_action,
+    enhance_progress, filter_class_point, grail_wait_done, main_shows_empty_selection,
+    parse_bare_level, level_reached_cap, read_level_from_ocr, recommends_no_material,
+    resolve_current_level_reads, resolve_level_reuse, text_point, wait_outcome,
     CurrentLevelRead, EnhanceProgress, EntryOutcome, LevelResolution, MainAction, Screen,
     SelectionFailure, SelectionOutcome, SelectionProgress, WaitFailure,
     SERVANT_FACE_MATCH_CROP, TWO_EXP_FACE_MATCH_CROP,
@@ -216,6 +216,59 @@ fn main_action_uses_level_then_brightness_and_routes_without_material_inference(
     assert_eq!(decide_main_action(80, 100, false, true, true, false), MainAction::Grail);
     assert_eq!(decide_main_action(37, 80, false, false, false, false), MainAction::Recommend);
     assert_eq!(decide_main_action(37, 80, false, true, false, false), MainAction::SkipUnlitButton);
+}
+
+#[test]
+fn ascension_wait_stops_on_the_post_ascension_page_instead_of_polling_forever() {
+    // A successful ascension returns to the 灵基再临 page with the raised cap,
+    // `未达到可灵基再临的等级` and a dim 强化 button; the direct ascension wait
+    // must end there so the runner taps 前往强化从者.
+    assert!(ascension_wait_done(
+        Screen::Ascension,
+        "未达到可灵基再临的等级",
+        false,
+        false
+    ));
+    assert!(ascension_wait_done(Screen::Ascension, "无法进行灵基再临", true, true));
+    // Non-OCR fallback: the confirmation/animation/result was seen and the page
+    // came back still with a dim 强化 button.
+    assert!(ascension_wait_done(Screen::Ascension, "", true, true));
+    // The still pre-ascension page (bright button) and a frame captured under
+    // the confirmation scrim must not end the wait early.
+    assert!(!ascension_wait_done(Screen::Ascension, "", true, false));
+    assert!(!ascension_wait_done(Screen::Ascension, "", false, true));
+    assert!(!ascension_wait_done(Screen::Grail, "", true, true));
+    assert!(!ascension_wait_done(Screen::Unknown, "", true, true));
+}
+
+#[test]
+fn transfer_page_button_is_located_from_its_label() {
+    // The final ascension's post page has no readable level message and can
+    // move its `前往强化从者` button; the runner locates the label itself.
+    let fragments = vec![
+        OcrFragment {
+            text: "灵基再临结果".into(),
+            region: NormRect { x: 0.17, y: 0.13, w: 0.16, h: 0.03 },
+            ocr_confidence: 0.99,
+        },
+        OcrFragment {
+            text: "前往强化从者".into(),
+            region: NormRect { x: 0.77, y: 0.38, w: 0.14, h: 0.04 },
+            ocr_confidence: 0.97,
+        },
+        OcrFragment {
+            text: "前往强化从者".into(),
+            region: NormRect { x: 0.0, y: 0.0, w: 0.10, h: 0.03 },
+            ocr_confidence: 0.40,
+        },
+    ];
+    let point = text_point(&fragments, "前往强化从者").unwrap();
+    assert!((point.x - 0.84).abs() < 1e-9, "x: {}", point.x);
+    assert!((point.y - 0.40).abs() < 1e-9, "y: {}", point.y);
+    // Unrelated labels and low-confidence noise must not move the tap.
+    assert!(text_point(&fragments, "前往灵基再临").is_none());
+    assert!(text_point(&fragments[2..], "前往强化从者").is_none());
+    assert!(text_point(&fragments, "").is_none());
 }
 
 #[test]
