@@ -1173,17 +1173,19 @@ impl ServantEnhancementRunner {
         // toggle it back off.
         self.tap(FILTER_RESET, "重置筛选")?;
         self.settle(250);
-        let rarity = match target.rarity {
-            5 => FILTER_RARITY_5,
-            4 => FILTER_RARITY_4,
-            3 => FILTER_RARITY_3,
-            2 => FILTER_RARITY_2,
-            1 => FILTER_RARITY_1,
-            _ => return Ok(false),
-        };
-        self.tap(rarity, "筛选稀有度")?;
-        self.settle(250);
-        if let Some(class) = filter_class_point(&target.class_name) {
+        let rarity = filter_rarity_point(target.rarity);
+        let class = filter_class_point(&target.class_name);
+        // Angra Mainyu (0★) has no rarity radio in the dialog. Keep the class
+        // filter instead of abandoning the filter entirely, so the Avenger list
+        // still gets narrowed down and the target stays reachable.
+        if rarity.is_none() && class.is_none() {
+            return Ok(false);
+        }
+        if let Some(rarity) = rarity {
+            self.tap(rarity, "筛选稀有度")?;
+            self.settle(250);
+        }
+        if let Some(class) = class {
             self.tap(class, "筛选职阶")?;
             self.settle(250);
         }
@@ -3100,6 +3102,18 @@ pub(super) fn text_point(fragments: &[OcrFragment], label: &str) -> Option<Point
                 )
             })
         })
+}
+
+pub(super) fn filter_rarity_point(rarity: u32) -> Option<Point> {
+    Some(match rarity {
+        5 => FILTER_RARITY_5,
+        4 => FILTER_RARITY_4,
+        3 => FILTER_RARITY_3,
+        2 => FILTER_RARITY_2,
+        1 => FILTER_RARITY_1,
+        // 0★ (Angra Mainyu) has no radio in the rarity row.
+        _ => return None,
+    })
 }
 
 pub(super) fn filter_class_point(class_name: &str) -> Option<Point> {

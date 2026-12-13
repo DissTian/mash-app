@@ -1,10 +1,10 @@
 use super::runner::{
     ascension_wait_done, classify_screen, current_level_from_result, decide_main_action,
-    enhance_progress, filter_class_point, grail_wait_done, main_shows_empty_selection,
-    parse_bare_level, level_reached_cap, read_level_from_ocr, recommends_no_material,
-    resolve_current_level_reads, resolve_level_reuse, text_point, wait_outcome,
-    CurrentLevelRead, EnhanceProgress, EntryOutcome, LevelResolution, MainAction, Screen,
-    SelectionFailure, SelectionOutcome, SelectionProgress, WaitFailure,
+    enhance_progress, filter_class_point, filter_rarity_point, grail_wait_done,
+    main_shows_empty_selection, parse_bare_level, level_reached_cap, read_level_from_ocr,
+    recommends_no_material, resolve_current_level_reads, resolve_level_reuse, text_point,
+    wait_outcome, CurrentLevelRead, EnhanceProgress, EntryOutcome, LevelResolution, MainAction,
+    Screen, SelectionFailure, SelectionOutcome, SelectionProgress, WaitFailure,
     SERVANT_FACE_MATCH_CROP, TWO_EXP_FACE_MATCH_CROP,
 };
 use crate::screen::{EnhancementCurrentLevelResult, NormRect, OcrFragment, OcrRegionResult};
@@ -551,6 +551,20 @@ fn cn_anchor_template_is_full_width_at_reference_scale() {
     let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
     assert!(width > 200, "anchor template must span the card width, got {width}");
     assert!(height < 60, "anchor template should stay a bottom-line strip, got {height}");
+}
+
+#[test]
+fn zero_star_target_skips_the_rarity_row_but_keeps_the_class_filter() {
+    // Angra Mainyu is 0★ and the filter dialog only has 1-5★ radios, so the
+    // runner must not abandon the class filter for him (previously the whole
+    // filter was skipped and the unfiltered list had to be scrolled).
+    assert!(filter_rarity_point(0).is_none());
+    for rarity in 1..=5 {
+        assert!(filter_rarity_point(rarity).is_some(), "rarity {rarity}");
+    }
+    assert!(filter_rarity_point(6).is_none());
+    // His class radio still exists, so the filtered list stays short.
+    assert!(filter_class_point("avenger").is_some());
 }
 
 #[test]
