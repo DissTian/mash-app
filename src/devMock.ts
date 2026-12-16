@@ -3,16 +3,18 @@ import { commandEditorDevBridge } from "./commandEditorDevMock";
 import { createInitialProjectSlots } from "./features/team/projectSlots";
 import type { AdvancedBattleScene, BattleScene } from "./types/command";
 import type { CraftEssence } from "./types/craftEssence";
+import type { CraftEssenceEnhancementMode } from "./types/automation";
 import type { ExportableConfigs } from "./types/dataManagement";
 import type { AutoBattleProfile, AutoBattleStrategy } from "./types/autoBattle";
-import type { OwnedGrandSlotChange, Project, ProjectCatalog } from "./types/project";
+import { editPreviewProject } from "./projectDevMock";
+import type { Project, ProjectCatalog } from "./types/project";
 import type { Servant } from "./types/servant";
 import { isServer, type Server } from "./types/server";
 import type { Profile } from "./types/profile";
 import type { TouchControlMode } from "./types/deviceControl";
 import type { DeviceResolutionStatus } from "./types/deviceResolution";
-import { isAppColorTheme, type AppColorTheme } from "./types/theme";
-import type { ServantPickerSettings } from "./types/appUiSettings";
+import { isAppColorTheme, isAppFontScale, type AppColorTheme, type AppFontScale } from "./types/theme";
+import { createServantPickerMock } from "./servantPickerDevMock";
 import type { CaptureHistoryState, PacketCaptureWorkspace } from "./types/packetCapture";
 
 type InvokeArgs = Record<string, unknown>;
@@ -89,6 +91,7 @@ const servants: Servant[] = [
 ];
 
 const altriaBondCe: CraftEssence = { id: 191, rarity: 4, category: "bond", name: "星之王冠" };
+const bondCeFor = (servantId: unknown) => servantId === 2 ? altriaBondCe : null;
 const craftEssences: CraftEssence[] = [
   { id: 1001, rarity: 5, category: "normal", name: "万华镜" },
   { id: 1002, rarity: 5, category: "normal", name: "黑之圣杯" },
@@ -109,6 +112,8 @@ function deviceResolutionStatus(): DeviceResolutionStatus {
   return { serial: selectedAdbSerial, displayId: 0, physicalSize, overrideSize, effectiveSize: overrideSize ?? physicalSize };
 }
 let server: Server = "JP";
+const previewTasks = new Set<string>();
+let previewEnhancementMode: CraftEssenceEnhancementMode = "qpEfficient";
 const profiles: Profile[] = [{ id: "preview-profile", name: "默认配置", server }];
 let mysticCodeGender: "female" | "male" = "female";
 let homeMasterFigureId = 470;
@@ -117,6 +122,7 @@ let supportCeFullGateThreshold = 0.6;
 let supportMlbIconThreshold = 0.7;
 let supportBondIconThreshold = 0.7;
 let touchControlMode: TouchControlMode = "scrcpy";
+let commandCodeMode: "strict" | "prefer" = "strict";
 let noblePhantasmDetectionMode: "card" | "gauge" | "gaugeBeforeAttack" = "card";
 let stopOnBondLevelUp = false;
 let stopOnBondMaxLevel = false;
@@ -134,9 +140,12 @@ let simulateStuckAttackSelection = false;
 let nextProjectNumber = 2;
 let nextProjectGroupNumber = 1;
 let activeProjectId: string | null = "dev-project-1";
+let recentBattleProjectIds: string[] = [];
+let recentBattleProjectLimit = 5;
 let appTheme: "light" | "dark" | "system" | null = null;
 let appColorTheme: AppColorTheme = "violet";
-let servantPickerSettings: ServantPickerSettings = { layout: "list", gridSize: "medium" };
+let appFontScale: AppFontScale = 100;
+const servantPicker = createServantPickerMock();
 let skillEditorLayout: "guided" | "simple" = "guided";
 let battleStartPanel: "operationLog" | "runStatus" | "none" = "operationLog";
 
@@ -282,6 +291,7 @@ function reorderCatalogIds(currentIds: string[], orderedIds: string[], label: st
 
 function recognitionSettings() {
   return {
+    commandCodeMode,
     noblePhantasmDetectionMode,
     supportCeThreshold,
     supportCeFullGateThreshold,
@@ -321,7 +331,7 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     case "get_craft_essences":
       return clone(craftEssences) as T;
     case "get_craft_essence_picker_data": {
-      const bondCe = args.servantId === 2 ? altriaBondCe : null;
+      const bondCe = bondCeFor(args.servantId);
       return {
         craftEssences: clone(args.grandBondOnly ? (bondCe ? [bondCe] : []) : craftEssences),
         recommendedIds: args.grandBondOnly ? [] : [1003],
@@ -515,6 +525,19 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
       ] as T;
     case "get_active_project_id":
       return activeProjectId as T;
+    case "get_recent_battle_projects": {
+      const available = new Set(args.availableProjectIds as string[]);
+      return {
+        limit: recentBattleProjectLimit,
+        projectIds: recentBattleProjectIds.filter((id) => available.has(id)).slice(0, recentBattleProjectLimit),
+      } as T;
+    }
+    case "set_recent_battle_project_limit": {
+      const limit = Number(args.limit);
+      if (!Number.isInteger(limit) || limit < 0) throw new Error("请输入非负整数");
+      recentBattleProjectLimit = limit;
+      return limit as T;
+    }
     case "set_active_project_id":
       activeProjectId =
         typeof args.activeProjectId === "string" ? args.activeProjectId : null;
@@ -528,19 +551,16 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
       return null as T;
     case "get_app_color_theme":
       return appColorTheme as T;
+    case "get_app_font_scale":
+      return appFontScale as T;
+    case "set_app_font_scale":
+      if (!isAppFontScale(args.value)) throw new Error("无效的字号");
+      appFontScale = args.value;
+      return appFontScale as T;
     case "get_servant_picker_settings":
-      return { ...servantPickerSettings } as T;
-    case "update_servant_picker_settings": {
-      if (args.action === "toggleLayout") {
-        servantPickerSettings = { ...servantPickerSettings, layout: servantPickerSettings.layout === "list" ? "grid" : "list" };
-      } else if (args.action === "cycleGridSize") {
-        const next = { small: "medium", medium: "large", large: "small" } as const;
-        servantPickerSettings = { ...servantPickerSettings, gridSize: next[servantPickerSettings.gridSize] };
-      } else {
-        throw new Error("无效的显示设置操作");
-      }
-      return { ...servantPickerSettings } as T;
-    }
+      return servantPicker.read() as T;
+    case "update_servant_picker_settings":
+      return servantPicker.update(args.action) as T;
     case "set_app_color_theme":
       if (!isAppColorTheme(args.value)) throw new Error("无效的主题配色");
       appColorTheme = args.value;
@@ -617,31 +637,14 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
       );
       return clone(project) as T;
     }
-    case "update_project": {
-      const project = clone(args.project as Project);
-      const previous = projects.find((item) => item.id === project.id);
-      for (const slot of project.slots) {
-        if (slot.type !== "servant") continue;
-        const old = previous?.slots.find((item) => item.id === slot.id && item.servantId === slot.servantId);
-        slot.ownedGrandMode = old?.ownedGrandMode;
-        slot.ownedGrandBondCraftEssenceId = old?.ownedGrandBondCraftEssenceId;
-        slot.ownedGrandCraftEssenceId = old?.ownedGrandCraftEssenceId;
-      }
-      projects = projects.map((item) => (item.id === project.id ? clone(project) : item));
-      return clone(project) as T;
-    }
-    case "update_owned_grand_slot": {
-      const project = projects.find((item) => item.id === args.projectId);
-      const slot = project?.slots.find((item) =>
-        item.id === args.slotId && item.type === "servant" && item.servantId === args.servantId,
-      );
-      if (!project || !slot) throw new Error("从者已更换，请重新打开编队设置");
-      const change = args.change as OwnedGrandSlotChange;
-      if (change.type === "mode") slot.ownedGrandMode = change.enabled;
-      else if (change.type === "bondCraftEssence") slot.ownedGrandBondCraftEssenceId = change.craftEssenceId;
-      else slot.ownedGrandCraftEssenceId = change.craftEssenceId;
-      return clone(project) as T;
-    }
+    case "patch_project":
+    case "delete_slot_servant":
+    case "mutate_formation":
+    case "update_owned_grand_slot":
+      return editPreviewProject(cmd, args, {
+        projects, battleScenesByProject, advancedBattleScenesByProject,
+        bondCeId: servantId => bondCeFor(servantId)?.id,
+      }) as T;
     case "get_project_recognition_settings": {
       const project = projects.find((item) => item.id === args.projectId);
       if (!project) throw new Error(`project not found: ${args.projectId}`);
@@ -658,6 +661,7 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
       return clone(project) as T;
     }
     case "delete_project":
+      recentBattleProjectIds = recentBattleProjectIds.filter((id) => id !== args.id);
       projects = projects.filter((project) => project.id !== args.id);
       removeProjectFromCatalog(String(args.id));
       if (activeProjectId === args.id) {
@@ -745,6 +749,7 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
       return { importedProjects: [] } as T;
     case "check_adb":
       return { connected: selectedAdbSerial != null, deviceName: selectedAdbSerial } as T;
+    case "pending_restart_version":
     case "check_application_update":
       return null as T;
     case "get_packet_capture_authorization":
@@ -872,6 +877,11 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     }
     case "open_profile":
       throw new Error("请在 Mash 桌面版打开账号窗口");
+    case "get_command_codes":
+      return { status: "ready", entries: [
+        { id: 8400010, iconPath: new URL("./assets/preview/command-codes/8400010.webp", import.meta.url).href, collectionNo: 1, name: server === "JP" ? "コード：モータル" : "纹章：人类" },
+        { id: 8400020, iconPath: new URL("./assets/preview/command-codes/8400020.webp", import.meta.url).href, collectionNo: 2, name: server === "JP" ? "コード：ブルート" : "纹章：野兽" },
+      ] } as T;
     case "get_server":
       return server as T;
     case "set_server":
@@ -883,6 +893,9 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
       return recognitionSettings() as T;
     case "get_debug_settings":
       return debugSettings() as T;
+    case "set_command_code_mode":
+      commandCodeMode = args.value === "prefer" ? "prefer" : "strict";
+      return recognitionSettings() as T;
     case "set_noble_phantasm_detection_mode":
       if (
         args.value === "card" ||
@@ -1068,13 +1081,41 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
       } as T;
     case "start_automation":
     case "start_rank_up_quest_automation":
-    case "start_interlude_automation":
-    case "stop_automation":
-    case "stop_automation_after_current":
-    case "start_enhancement_automation":
-    case "stop_enhancement_automation":
+    case "start_interlude_automation": {
+      previewTasks.add("automation");
+      const id = args.projectId as string;
+      if (id && projects.some((project) => project.id === id)) {
+        recentBattleProjectIds = [id, ...recentBattleProjectIds.filter((entry) => entry !== id)];
+      }
+      return null as T;
+    }
+    case "get_craft_essence_enhancement_automation_status":
+      return {
+        status: previewTasks.has("craft_essence_enhancement_automation") ? "running" : "idle",
+        mode: previewEnhancementMode,
+      } as T;
+    case "get_automation_status":
+    case "get_enhancement_automation_status":
+    case "get_friend_point_summon_automation_status":
+    case "get_lottery_draw_status":
+      return { status: previewTasks.has(cmd.slice("get_".length, -"_status".length)) ? "running" : "idle" } as T;
     case "start_craft_essence_enhancement_automation":
+      previewEnhancementMode = args.mode === "fast" ? "fast" : "qpEfficient";
+      previewTasks.add("craft_essence_enhancement_automation");
+      return null as T;
+    case "start_enhancement_automation":
+    case "start_friend_point_summon_automation":
+    case "start_lottery_draw":
+      previewTasks.add(cmd.slice("start_".length));
+      return null as T;
+    case "stop_automation":
+    case "stop_enhancement_automation":
     case "stop_craft_essence_enhancement_automation":
+    case "stop_friend_point_summon_automation":
+    case "stop_lottery_draw":
+      previewTasks.delete(cmd.slice("stop_".length));
+      return null as T;
+    case "stop_automation_after_current":
     case "debug_shutdown":
     case "debug_reload_sidecar":
       return null as T;
@@ -1088,10 +1129,12 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     case "debug_get_cv_config":
       return { screens: {} } as T;
     case "debug_list_templates":
+    case "debug_list_template_files":
       return [] as T;
     case "debug_list_servant_assets":
       return servants.map((servant) => servant.id) as T;
     case "debug_runner_coordinates":
+    case "debug_get_runner_coordinates":
       return { groups: [] } as T;
     case "bench_list_presets":
       return [

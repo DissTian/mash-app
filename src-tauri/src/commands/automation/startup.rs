@@ -9,7 +9,7 @@ use crate::device_operation::DeviceOperationLease;
 use crate::operation_log::{self, DebugSource};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub(super) struct AutomationSession {
+pub(crate) struct AutomationSession {
     pub adb: adb::Adb,
     pub sidecar: screen::SidecarClient,
     pub input_size: (u32, u32),
@@ -191,6 +191,45 @@ mod tests {
                 &format!("failed:{}", super::super::ADB_RESET_USER_MESSAGE),
             ]
         );
+    }
+
+    #[test]
+    fn battle_preparation_failure_notifies_even_when_history_cannot_open() {
+        use super::super::{battle_notification::BattleFinish, fail_automation_start};
+        use crate::battle_statistics::BattleRunRecorder;
+        use crate::runner::{BattleRunHandle, RunnerState};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4();
+        let run = Arc::new(BattleRunHandle::new(id, RunnerState::Starting, None));
+        // A directory in place of the database exercises a real recorder open error.
+        let recorder = BattleRunRecorder::start_at(dir.path().to_owned(), None, id, || {});
+        assert!(recorder.is_err());
+        let messages = RefCell::new(Vec::new());
+        let finish = BattleFinish {
+            run: run.clone(),
+            recorder: recorder.ok(),
+            notify: |body| {
+                messages.borrow_mut().push(body);
+                Ok(())
+            },
+        };
+        let session = finish_startup::<()>(
+            Err(StartupError::from("ADB 尚未连接".to_owned())),
+            &run.cancel,
+            StartupFeedback {
+                scope: "runner",
+                progress: &|_| {},
+                failed: &|message| fail_automation_start(&run, message, |_| {}),
+                cancelled: &|| panic!("unexpected cancellation"),
+            },
+            |_| {},
+        );
+        assert!(session.is_none());
+        assert!(messages.borrow().is_empty());
+        drop(finish);
+        assert_eq!(messages.into_inner(), ["战斗失败：ADB 尚未连接"]);
     }
 
     #[test]

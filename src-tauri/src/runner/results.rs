@@ -77,6 +77,31 @@ const FULL_TEMPLATE_CROP: NormRect = NormRect {
 };
 const LOOT_SCREENSHOT_WAIT_SECONDS: f64 = 0.2;
 
+impl BattleRunHandle {
+    pub(crate) fn count_settled_round(&self) -> u32 {
+        let mut progress = self.progress.lock().unwrap();
+        progress.completed_runs += 1;
+        progress.completed_runs
+    }
+
+    /// Check for a stop after publishing progress, then commit it only on a successful exit tap.
+    pub(crate) fn advance_after_settlement(
+        &self,
+        repeat: bool,
+        advance: impl FnOnce(bool) -> bool,
+    ) {
+        let progress = self.progress.lock().unwrap().clone();
+        let should_repeat = progress
+            .max_runs
+            .map_or(repeat, |max| progress.completed_runs < max);
+        let stop_requested = self.stop_after_current.load(Ordering::Relaxed);
+        let continue_quest = !stop_requested && should_repeat;
+        if advance(continue_quest) && !continue_quest {
+            self.finish_after_settlement(stop_requested);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FiveStarCeDropStopAction {
     Continue,
@@ -287,7 +312,7 @@ impl Runner {
                         "BattleResultBond",
                         &format!("检测到牵绊等级提升{level}，自动停止"),
                     );
-                    self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+                    self.run.finish_with_reason(BattleStopReason::BondLevel);
                     return Ok(());
                 }
                 BondResultStopAction::StopOnMaxLevel => {
@@ -299,7 +324,7 @@ impl Runner {
                         "BattleResultBond",
                         &format!("检测到牵绊等级达到 {level}，自动停止"),
                     );
-                    self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+                    self.run.finish_with_reason(BattleStopReason::BondLevel);
                     return Ok(());
                 }
                 BondResultStopAction::Continue => {}
@@ -314,8 +339,8 @@ impl Runner {
                 self.emit("BattleResultBond", "牵绊等级提升，前往下一画面");
             }
         } else {
-            if !self.battle_result_bond_handled {
-                self.battle_result_bond_handled = true;
+            if !self.settlement.bond_handled {
+                self.settlement.bond_handled = true;
                 self.emit("BattleResultBond", "羁绊点数结算，前往下一画面");
             }
         }
@@ -343,8 +368,8 @@ impl Runner {
     }
 
     pub(crate) fn handle_battle_result_loot(&mut self) -> AutomationResult<()> {
-        if !self.battle_result_loot_handled {
-            self.battle_result_loot_handled = true;
+        if !self.settlement.loot_handled {
+            self.settlement.loot_handled = true;
 
             if self.config.auto_capture_battle_result_loot {
                 match self.capture_battle_result_loot_screenshot().recoverable()? {
@@ -365,11 +390,11 @@ impl Runner {
                 match self.count_visible_five_star_ce_drops().recoverable()? {
                     Ok(new_drops) => {
                         let (next_total, action) = five_star_ce_drop_stop_action(
-                            self.five_star_ce_drop_count,
+                            self.statistics.five_star_ce_drop_count,
                             new_drops,
                             target,
                         );
-                        self.five_star_ce_drop_count = next_total;
+                        self.statistics.five_star_ce_drop_count = next_total;
                         self.emit(
                             "BattleResultLoot",
                             &format!(
@@ -381,7 +406,8 @@ impl Runner {
                                 "BattleResultLoot",
                                 &format!("五星礼装掉落累计达到 {target} 个，自动停止"),
                             );
-                            self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+                            self.run
+                                .finish_with_reason(BattleStopReason::CraftEssenceDrop);
                             return Ok(());
                         }
                     }
@@ -451,7 +477,7 @@ impl Runner {
         std::fs::create_dir_all(&dir).context("创建战利品截图目录失败")?;
         let path = dir.join(battle_result_loot_screenshot_filename(
             std::time::SystemTime::now(),
-            self.completed_mission_runs,
+            self.run.completed_runs(),
         ));
         let jpeg = self
             .sidecar()
@@ -466,7 +492,7 @@ impl Runner {
         std::fs::create_dir_all(&dir).context("创建牵绊升级截图目录失败")?;
         let path = dir.join(bond_level_up_screenshot_filename(
             std::time::SystemTime::now(),
-            self.completed_mission_runs,
+            self.run.completed_runs(),
         ));
         let jpeg = self
             .sidecar()
@@ -487,12 +513,12 @@ impl Runner {
     ///   loop's post-handler check exits cleanly so the user sees the
     ///   "已完成" toast.
     pub(crate) fn handle_battle_result_continue(&mut self) -> AutomationResult<()> {
-        if self.battle_result_continue_handled {
+        if self.settlement.continue_handled {
             self.emit("BattleResultContinue", "等待结算页切换…");
             thread::sleep(ACTION_DELAY);
             return Ok(());
         }
-        self.battle_result_continue_handled = true;
+        self.settlement.continue_handled = true;
 
         if self.interlude_quest_active() {
             if let Some(runtime) = self.interlude_quest.as_mut() {
@@ -502,7 +528,11 @@ impl Runner {
             if !self.tap_at("BattleResultContinue", BATTLE_RESULT_CONTINUE_STOP) {
                 return Ok(());
             }
-            self.mark_interlude_return_pending();
+            if self.should_stop_after_current() {
+                self.run.finish_after_settlement(true);
+            } else {
+                self.mark_interlude_return_pending();
+            }
             thread::sleep(ACTION_DELAY);
             return Ok(());
         }
@@ -518,34 +548,27 @@ impl Runner {
             return Ok(());
         }
 
-        self.completed_mission_runs += 1;
+        let run = self.run.clone();
+        let completed = run.count_settled_round();
         self.emit_run_progress();
-
-        let reached_run_cap = self
-            .config
-            .max_mission_runs
-            .is_some_and(|max| self.completed_mission_runs >= max);
-        let should_repeat = self.config.max_mission_runs.is_some() || self.config.repeat_mission;
-
-        if should_repeat && !reached_run_cap && !self.should_stop_after_current() {
+        run.advance_after_settlement(self.config.repeat_mission, |continue_quest| {
+            if !continue_quest {
+                self.emit(
+                    "BattleResultContinue",
+                    &format!("结束任务（已完成 {completed} 轮）"),
+                );
+                return self.tap_at("BattleResultContinue", BATTLE_RESULT_CONTINUE_STOP);
+            }
             self.emit("BattleResultContinue", "继续重复任务");
             if !self.tap_at("BattleResultContinue", BATTLE_RESULT_CONTINUE_REPEAT) {
-                return Ok(());
+                return false;
             }
             self.team_changed = false;
             self.servants_placed.clear();
             self.battle = BattleState::new();
             thread::sleep(ACTION_DELAY);
-        } else {
-            self.emit(
-                "BattleResultContinue",
-                &format!("结束任务（已完成 {} 轮）", self.completed_mission_runs),
-            );
-            if !self.tap_at("BattleResultContinue", BATTLE_RESULT_CONTINUE_STOP) {
-                return Ok(());
-            }
-            self.transition_lifecycle(RunnerLifecycleEvent::Finished);
-        }
+            true
+        });
         Ok(())
     }
 }

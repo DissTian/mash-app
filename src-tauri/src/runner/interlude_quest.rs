@@ -718,7 +718,8 @@ impl Runner {
                     .unwrap_or(0)
             ),
         );
-        self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+        self.run
+            .finish_after_settlement(self.should_stop_after_current());
     }
 
     /// Recover when a quest phase suddenly observes the terminal or the
@@ -2176,14 +2177,7 @@ impl Runner {
     }
 
     fn reset_interlude_support_search(&mut self) {
-        self.support_selected = false;
-        self.support_scroll_count = 0;
-        self.support_scroll_end_progress = SupportScrollEndProgress::default();
-        self.support_refresh_count = 0;
-        self.support_class_search = SupportClassSearchProgress::default();
-        self.support_select_settle_ticks = 0;
-        self.support_extra_class_filter_configured = false;
-        self.support_level_progress = SupportLevelPanelProgress::default();
+        self.search = SupportSearch::default();
     }
 
     pub(crate) fn interlude_restricted_selection_active(&self) -> bool {
@@ -2204,10 +2198,10 @@ impl Runner {
             }
             return Ok(());
         }
-        if !self.support_class_search.tab_done
-            && support_screen_needs_settle(self.support_select_settle_ticks)
+        if !self.search.class.tab_done
+            && support_screen_needs_settle(self.search.select_settle_ticks)
         {
-            self.support_select_settle_ticks += 1;
+            self.search.select_settle_ticks += 1;
             thread::sleep(SUPPORT_SELECT_SETTLE_TICK);
             return Ok(());
         }
@@ -2275,7 +2269,7 @@ impl Runner {
             if let Some(runtime) = self.interlude_quest.as_mut() {
                 runtime.submitted_restricted_npc |= runtime.selecting_restricted_npc;
             }
-            self.support_selected = true;
+            self.search.selected = true;
             thread::sleep(ACTION_DELAY);
         }
         Ok(())

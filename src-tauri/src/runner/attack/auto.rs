@@ -42,6 +42,7 @@ fn card_pick(card: &CommandCardMatch) -> Pick {
         point: Point::new(card.x, card.y),
         servant_id: card.servant_id,
         suit: card.suit.clone(),
+        code_match: None,
         from_priority: Some("自动战斗".into()),
     }
 }

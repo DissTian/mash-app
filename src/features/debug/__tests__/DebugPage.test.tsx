@@ -272,7 +272,7 @@ describe("DebugPage", () => {
     await renderDebugPage();
 
     await user.click(screen.getByRole("button", { name: "添加从者" }));
-    await user.type(screen.getByPlaceholderText("搜索从者名称..."), "梅");
+    await user.type(screen.getByPlaceholderText("搜索从者名称、别名或宝具"), "梅");
     await user.click(screen.getByRole("option", { name: /梅林/ }));
 
     expect(screen.getByRole("button", { name: "梅林" })).toBeInTheDocument();
@@ -421,7 +421,7 @@ describe("DebugPage", () => {
 
     await user.click(screen.getByRole("button", { name: "设置" }));
     await user.click(screen.getByRole("button", { name: "配置助战礼装" }));
-    await user.type(screen.getByPlaceholderText("搜索礼装名称..."), "黑");
+    await user.type(screen.getByPlaceholderText("搜索礼装名称"), "黑");
     await user.click(screen.getByRole("option", { name: /黑之圣杯/ }));
     await user.click(screen.getByRole("button", { name: "应用并关闭" }));
 
@@ -493,7 +493,7 @@ describe("DebugPage", () => {
 
     await user.click(screen.getByRole("button", { name: "选择助战从者" }));
     await user.type(
-      screen.getByPlaceholderText("搜索从者名称..."),
+      screen.getByPlaceholderText("搜索从者名称、别名或宝具"),
       "星之希耶尔"
     );
     await user.click(screen.getByRole("option", { name: /星之希耶尔/ }));
@@ -577,7 +577,7 @@ describe("DebugPage", () => {
 
     await user.click(screen.getByRole("button", { name: "选择助战从者" }));
     await user.type(
-      screen.getByPlaceholderText("搜索从者名称..."),
+      screen.getByPlaceholderText("搜索从者名称、别名或宝具"),
       "星之希耶尔"
     );
     await user.click(await screen.findByRole("option", { name: /星之希耶尔/ }));

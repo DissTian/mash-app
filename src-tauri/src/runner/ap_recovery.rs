@@ -131,18 +131,10 @@ pub(crate) fn ap_recovery_candidates_for_page(
     configured: &[ApRecoveryItem],
     page: ApRecoveryPage,
 ) -> Vec<ApRecoveryTemplate> {
-    [
-        ApRecoveryItem::Gold,
-        ApRecoveryItem::Silver,
-        ApRecoveryItem::Bronze,
-        ApRecoveryItem::Copper,
-        ApRecoveryItem::Rainbow,
-    ]
-    .into_iter()
-    .filter(|item| configured.contains(item))
-    .map(ap_recovery_template)
-    .filter(|template| template.page == page)
-    .collect()
+    ApRecoveryItem::ordered(configured)
+        .map(ap_recovery_template)
+        .filter(|template| template.page == page)
+        .collect()
 }
 
 pub(crate) fn available_ap_recovery_items(
@@ -191,15 +183,28 @@ pub(super) fn search_ap_recovery_pages<T>(
     Ok(ApRecoverySearchOutcome::NotFound)
 }
 
-impl Runner {
-    pub(crate) fn available_ap_recovery_items(&self) -> Vec<ApRecoveryItem> {
-        available_ap_recovery_items(
-            &self.config.ap_recovery_items,
-            self.config.ap_recovery_limits,
-            &self.ap_recovery_usage,
-        )
+impl BattleRunHandle {
+    pub(crate) fn prepare_ap_recovery(
+        &self,
+        configured: &[ApRecoveryItem],
+        limits: ApRecoveryLimits,
+        usage: &BattleRunApRecoveryUsage,
+        emit: impl FnOnce(&str),
+    ) -> Vec<ApRecoveryItem> {
+        let available = available_ap_recovery_items(configured, limits, usage);
+        if available.is_empty() {
+            if configured.is_empty() {
+                emit("行动力不足且未配置自动吃苹果，停止");
+            } else {
+                emit("所有已配置苹果均已达到使用上限，停止");
+            }
+            self.finish_with_reason(BattleStopReason::ApUnavailable);
+        }
+        available
     }
+}
 
+impl Runner {
     pub(crate) fn find_ap_recovery_item(
         &mut self,
         item: ApRecoveryTemplate,
@@ -300,8 +305,8 @@ impl Runner {
 
     pub(crate) fn resolve_pending_ap_recovery(&mut self, screen: Screen) {
         let (pending, confirmed) =
-            resolve_pending_ap_recovery_item(self.pending_ap_recovery_item, screen);
-        self.pending_ap_recovery_item = pending;
+            resolve_pending_ap_recovery_item(self.statistics.pending_ap_recovery_item, screen);
+        self.statistics.pending_ap_recovery_item = pending;
         if let Some(item) = confirmed {
             self.record_ap_recovery_usage(item);
         }
@@ -310,7 +315,7 @@ impl Runner {
     fn finish_ap_recovery_attempt(&mut self, item: ApRecoveryItem, outcome: ApRecoveryUseOutcome) {
         match outcome {
             ApRecoveryUseOutcome::Confirmed => self.record_ap_recovery_usage(item),
-            ApRecoveryUseOutcome::Pending => self.pending_ap_recovery_item = Some(item),
+            ApRecoveryUseOutcome::Pending => self.statistics.pending_ap_recovery_item = Some(item),
             ApRecoveryUseOutcome::Failed => {}
         }
     }
@@ -338,16 +343,13 @@ impl Runner {
     }
 
     pub(crate) fn handle_ap_recovery(&mut self) -> AutomationResult<()> {
-        if self.config.ap_recovery_items.is_empty() {
-            self.emit("APRecovery", "行动力不足且未配置自动吃苹果，停止");
-            self.transition_lifecycle(RunnerLifecycleEvent::Finished);
-            return Ok(());
-        }
-
-        let available = self.available_ap_recovery_items();
+        let available = self.run.prepare_ap_recovery(
+            &self.config.ap_recovery_items,
+            self.config.ap_recovery_limits,
+            &self.run.progress_snapshot().ap_recovery_usage,
+            |message| self.emit("APRecovery", message),
+        );
         if available.is_empty() {
-            self.emit("APRecovery", "所有已配置苹果均已达到使用上限，停止");
-            self.transition_lifecycle(RunnerLifecycleEvent::Finished);
             return Ok(());
         }
 
@@ -384,7 +386,7 @@ impl Runner {
             ApRecoverySearchOutcome::NotFound => "所有已配置苹果数量不足，停止",
         };
         self.emit("APRecovery", message);
-        self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+        self.run.finish_with_reason(BattleStopReason::ApUnavailable);
         Ok(())
     }
 }

@@ -20,7 +20,7 @@ import {
 
 interface ApRecoveryPanelProps {
   items: BattleApRecoveryItem[];
-  limits: BattleApRecoveryLimits;
+  limits: Partial<BattleApRecoveryLimits>;
   /**
    * Items already consumed by the active run, keyed by recovery item. When
    * provided, a limited item shows how many uses are left and the badge

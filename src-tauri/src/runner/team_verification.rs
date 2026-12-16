@@ -340,7 +340,7 @@ fn mystic_code_check_failure(
 
 impl Runner {
     pub(super) fn team_check_skipped(&self) -> bool {
-        self.team_verification.lock().unwrap().skipped
+        self.run.team_verification.lock().unwrap().skipped
     }
 
     /// The caller owns the screenshot and the start tap. Collect every problem
@@ -352,7 +352,7 @@ impl Runner {
                 evidence: serde_json::Value::Null,
             };
         }
-        let targets = self.team_check_targets.formation.clone();
+        let targets = self.resources.team_check_targets.formation.clone();
         let mut recognition = serde_json::json!({});
         let mut issues = if targets.is_empty() {
             Vec::new()
@@ -377,7 +377,7 @@ impl Runner {
         };
         if let Some(id) = self.config.mystic_code_id {
             let size = super::prebattle::mystic_code_item_template_size(self.frame_w, self.frame_h);
-            let templates = self.mystic_code_item_templates.clone();
+            let templates = self.resources.mystic_code_item_templates.clone();
             let reason = mystic_code_check_failure(&templates, |path| {
                 self.sidecar()
                     .find_region_with_template_size(
@@ -394,7 +394,7 @@ impl Runner {
                     slot_index: None,
                     kind: TeamCheckKind::MysticCode,
                     grand_ce_slot: None,
-                    expected_name: self
+                    expected_name: self.resources
                         .mystic_code_name
                         .clone()
                         .unwrap_or_else(|| format!("御主礼装 {id}")),
@@ -440,7 +440,7 @@ impl Runner {
         if self.is_cancelled() {
             return;
         }
-        let report = self.team_verification.lock().unwrap().block(issues);
+        let report = self.run.team_verification.lock().unwrap().block(issues);
         self.transition_lifecycle(RunnerLifecycleEvent::VerificationBlocked);
         self.emit_warn("TeamConfirm", "编队检查未通过，已暂停，等待处理");
         let _ = self.app_handle.emit(TEAM_VERIFICATION_EVENT, Some(&report));
@@ -448,7 +448,7 @@ impl Runner {
             if self.is_cancelled() {
                 break;
             }
-            let decision = self.team_verification.lock().unwrap().take_decision();
+            let decision = self.run.team_verification.lock().unwrap().take_decision();
             if let Some(decision) = decision {
                 self.battle.reset_battle_load_wait(Instant::now());
                 self.transition_lifecycle(RunnerLifecycleEvent::VerificationResolved);
@@ -468,7 +468,7 @@ impl Runner {
     }
 
     pub(super) fn clear_team_verification_report(&self) {
-        self.team_verification.lock().unwrap().report = None;
+        self.run.team_verification.lock().unwrap().report = None;
         let _ = self.app_handle.emit(
             TEAM_VERIFICATION_EVENT,
             Option::<TeamVerificationReport>::None,

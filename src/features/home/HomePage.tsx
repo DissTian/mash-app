@@ -1,5 +1,6 @@
+import { Dialog } from "../../components/common/MashDialog";
 import { useEffect, useRef, useState } from "react";
-import { Avatar, Button, Dialog, Flex, IconButton, Text } from "@radix-ui/themes";
+import { Avatar, Button, IconButton, Text } from "@radix-ui/themes";
 import { ArrowLeftIcon } from "@radix-ui/react-icons";
 import { convertFileSrc } from "../../tauri";
 import { masterFacePath, masterFigurePath, type MysticCode } from "../../types/mysticCode";
@@ -14,7 +15,6 @@ interface HomePageProps {
   showEnhancement: boolean;
   showRankUpQuest: boolean;
   showInterlude: boolean;
-  showServantEnhancement: boolean;
   showAutoBattle: boolean;
   onSelectFigure: (id: number) => Promise<void>;
   onOpenTeam: () => void;
@@ -37,7 +37,6 @@ export function HomePage({
   showEnhancement,
   showRankUpQuest,
   showInterlude,
-  showServantEnhancement,
   showAutoBattle,
   onSelectFigure,
   onOpenTeam,
@@ -221,9 +220,7 @@ export function HomePage({
               {showEnhancement && (
                 <TaskCard appearance="enhance" number="03" caption="ENHANCE" title="强化" description="概念礼装强化" onClick={onOpenCraftEssenceEnhancement} />
               )}
-              {showServantEnhancement && (
-                <TaskCard appearance="enhance" number="04" caption="SERVANT" title="从者强化" description="从者自动升级" onClick={onOpenServantEnhancement} />
-              )}
+              <TaskCard appearance="enhance" number="04" caption="SERVANT" title="从者强化" description="从者自动升级" onClick={onOpenServantEnhancement} />
             </>
           )}
         </nav>
@@ -257,9 +254,9 @@ export function HomePage({
             </div>
           )}
           {saveError && <Text size="2" color="red">{saveError}</Text>}
-          <Flex justify="end" mt="3">
+          <Dialog.Actions mt="3">
             <Button variant="soft" color="gray" onClick={() => setPickerOpen(false)}>关闭</Button>
-          </Flex>
+          </Dialog.Actions>
         </Dialog.Content>
       </Dialog.Root>
     </main>

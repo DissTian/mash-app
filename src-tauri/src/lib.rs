@@ -23,6 +23,7 @@ mod screen;
 mod servant_enhancement;
 mod server;
 mod storage;
+mod storage_management;
 #[cfg(any(dev, test))]
 mod telemetry;
 mod touch;
@@ -43,7 +44,7 @@ use std::sync::Mutex;
 
 pub use models::*;
 pub use server::{
-    stream_meets_minimum_resolution, stream_resolution_error, Server, STREAM_BIT_RATE,
+    is_supported_stream_resolution, stream_resolution_error, Server, STREAM_BIT_RATE,
     STREAM_MAX_FPS, STREAM_MAX_SIZE,
 };
 
@@ -71,8 +72,10 @@ pub fn run() {
     let mut telemetry = telemetry::init();
 
     tauri::Builder::default()
+        .manage(profiles::shared_resources::PendingRestart::default())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -104,7 +107,7 @@ pub fn run() {
             app.manage(profiles);
             app.manage(migration);
             app.manage(profiles::windows::ProfileWindows::default());
-            commands::catalog::initialize_catalogs(paths::app_assets_dir(app.handle()));
+            commands::catalog::initialize_catalogs(data_root.clone());
             platform::configure_app_menu(app)?;
             refresh_asset_protocol_scope(app.handle())?;
             if let Err(error) = profiles::windows::open_requested(app.handle(), requested_profile) {
@@ -125,6 +128,12 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            storage_management::get_storage_directories,
+            storage_management::move_storage_directory,
+            storage_management::cleanup::list_storage_cleanup,
+            storage_management::cleanup::preview_storage_cleanup,
+            storage_management::cleanup::clean_storage,
+            storage_management::cleanup::clean_legacy_storage,
             profiles::list_profiles,
             profiles::create_profile,
             profiles::rename_profile,
@@ -135,6 +144,8 @@ pub fn run() {
             profiles::windows::open_debug_canvas,
             profiles::shared_resources::begin_application_update,
             profiles::shared_resources::finish_application_update,
+            profiles::shared_resources::pending_restart_version,
+            profiles::shutdown::restart_after_update,
             profiles::debug_preferences::load_debug_page_preferences,
             profiles::debug_preferences::save_debug_page_preferences,
             commands::settings::check_application_update,
@@ -221,6 +232,8 @@ pub fn run() {
             commands::projects::reorder_projects_in_group,
             commands::projects::get_grand_class_definitions,
             commands::projects::get_active_project_id,
+            commands::projects::get_recent_battle_projects,
+            commands::projects::set_recent_battle_project_limit,
             commands::projects::get_home_master_figure_id,
             commands::projects::set_home_master_figure_id,
             commands::projects::set_active_project_id,
@@ -228,6 +241,8 @@ pub fn run() {
             commands::projects::set_app_theme,
             commands::projects::get_app_color_theme,
             commands::projects::set_app_color_theme,
+            commands::projects::get_app_font_scale,
+            commands::projects::set_app_font_scale,
             commands::projects::get_battle_start_panel,
             commands::projects::set_battle_start_panel,
             commands::projects::get_skill_editor_layout,
@@ -238,7 +253,8 @@ pub fn run() {
             commands::projects::set_mystic_code_gender,
             commands::projects::create_project,
             commands::projects::duplicate_project,
-            commands::projects::update_project,
+            commands::projects::mutate_formation,
+            commands::projects::patch_project,
             commands::projects::update_owned_grand_slot,
             commands::projects::get_project_recognition_settings,
             commands::projects::set_project_recognition_threshold,
@@ -275,6 +291,7 @@ pub fn run() {
             commands::settings::get_debug_settings,
             commands::settings::set_image_recognition_debug_mode,
             commands::settings::set_sequence_recognition_debug_mode,
+            commands::settings::set_command_code_mode,
             commands::settings::set_noble_phantasm_detection_mode,
             commands::settings::set_support_ce_threshold,
             commands::settings::set_support_ce_full_gate_threshold,

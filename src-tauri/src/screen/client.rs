@@ -18,6 +18,8 @@ use tauri_plugin_shell::process::CommandEvent;
 use tauri_plugin_shell::ShellExt;
 
 pub struct SidecarClient {
+    #[cfg(test)]
+    script: Option<tests::SidecarScript>,
     transport: Arc<Mutex<SidecarTransport>>,
     touch_settings: Arc<Mutex<TouchControlSettings>>,
     stream: Option<StreamSession>,
@@ -183,6 +185,8 @@ impl SidecarClient {
         });
 
         let mut client = Self {
+            #[cfg(test)]
+            script: None,
             transport: Arc::new(Mutex::new(SidecarTransport {
                 child: Some(child),
                 line_rx,
@@ -365,6 +369,12 @@ impl SidecarClient {
         request: &serde_json::Value,
         timeout: Duration,
     ) -> Result<serde_json::Value, CvError> {
+        #[cfg(test)]
+        if let Some(script) = &mut self.script {
+            let response = script.reply(request)?;
+            self.check_response(&response)?;
+            return Ok(response);
+        }
         let response = self
             .transport
             .lock()
@@ -388,9 +398,8 @@ impl SidecarClient {
     }
 
     /// Start the scrcpy server on the device and begin streaming.
-    /// Returns the negotiated codec (width, height) -- already downscaled by
-    /// the device if `max_size` was non-zero, so this is what every decoded
-    /// frame will measure, not the raw display size.
+    /// Returns the first decoded frame's (width, height). The codec handshake,
+    /// subsequent frames and the device input surface can have different sizes.
     pub fn start_stream(
         &mut self,
         app: &crate::ProfileApp,
@@ -479,12 +488,11 @@ impl SidecarClient {
         Ok((w, h))
     }
 
-    pub(crate) fn stream_matches_device(
-        &self,
-        device_serial: Option<&str>,
-        display_id: u32,
-    ) -> bool {
-        self.matching_stream(device_serial, display_id).is_some()
+    pub(crate) fn can_reuse_stream(&self, device_serial: Option<&str>, display_id: u32) -> bool {
+        self.matching_stream(device_serial, display_id)
+            .is_some_and(|session| {
+                crate::is_supported_stream_resolution(session.size.0, session.size.1)
+            })
     }
 
     fn matching_stream(
@@ -694,9 +702,93 @@ mod tests {
     use super::*;
     use crate::automation_error::{AutomationError, AutomationResult, AutomationResultExt};
 
+    pub(super) struct SidecarScript {
+        replies: std::collections::VecDeque<serde_json::Value>,
+        requests: Vec<serde_json::Value>,
+    }
+
+    impl SidecarScript {
+        pub(super) fn reply(
+            &mut self,
+            request: &serde_json::Value,
+        ) -> Result<serde_json::Value, CvError> {
+            self.requests.push(request.clone());
+            self.replies
+                .pop_front()
+                .ok_or_else(|| format!("unexpected sidecar request: {request}").into())
+        }
+    }
+
+    impl SidecarClient {
+        pub(crate) fn scripted(replies: impl IntoIterator<Item = serde_json::Value>) -> Self {
+            let mut client = client_without_process();
+            client.script = Some(SidecarScript {
+                replies: replies.into_iter().collect(),
+                requests: Vec::new(),
+            });
+            client
+        }
+
+        pub(crate) fn scripted_requests(&self) -> &[serde_json::Value] {
+            &self.script.as_ref().unwrap().requests
+        }
+
+        pub(crate) fn set_scripted_stream(
+            &mut self,
+            serial: &str,
+            display_id: u32,
+            size: (u32, u32),
+            control_mode: TouchControlMode,
+        ) {
+            self.stream = Some(StreamSession {
+                size,
+                device: Some((serial.into(), display_id)),
+                control_mode,
+                control: None,
+            });
+        }
+    }
+
+    #[test]
+    fn only_a_cleaned_up_sidecar_is_returned_to_the_cache() {
+        use serde_json::json;
+
+        for (stop_ok, release_ok) in [(true, true), (true, false), (false, true)] {
+            let cache = Mutex::new(None);
+            let mut client = SidecarClient::scripted([
+                json!({"ok": stop_ok, "running": false}),
+                json!({"ok": release_ok}),
+                json!({"ok": true}),
+            ]);
+            client.set_scripted_stream("device", 2, (1600, 896), TouchControlMode::Scrcpy);
+            client.use_battle_detection();
+            client.diagnostic_enabled = true;
+            client.return_to_cache(Some(&cache));
+            let cached = cache.lock().unwrap().take();
+            if stop_ok && release_ok {
+                let mut recovered = cached.expect("the next run can take the same client");
+                assert_eq!(recovered.stream_size(), None);
+                assert!(recovered.detection_screens.is_none());
+                assert!(!recovered.diagnostic_enabled);
+                assert_eq!(
+                    recovered.scripted_requests(),
+                    &[json!({"cmd":"stop_stream"}), json!({"cmd":"release_ocr"})]
+                );
+                recovered.set_digit_recognition_mode("shadow").unwrap();
+                assert_eq!(
+                    recovered.scripted_requests()[2],
+                    json!({"cmd":"set_digit_recognition_mode","mode":"shadow"})
+                );
+            } else {
+                assert!(cached.is_none());
+            }
+        }
+    }
+
     fn client_without_process() -> SidecarClient {
         let (_, line_rx) = mpsc::channel();
         SidecarClient {
+            script: None,
             transport: Arc::new(Mutex::new(SidecarTransport {
                 child: None,
                 line_rx,
@@ -726,7 +818,7 @@ mod tests {
         let client = client_without_process();
         assert_eq!(client.stream_size(), None);
         assert!(client.matching_stream(Some("device"), 0).is_none());
-        assert!(!client.stream_matches_device(None, 0));
+        assert!(!client.can_reuse_stream(None, 0));
     }
 
     #[test]
@@ -744,13 +836,55 @@ mod tests {
             .unwrap()
             .control
             .is_none());
-        assert!(client.stream_matches_device(Some("emulator-5554"), 2));
-        assert!(!client.stream_matches_device(Some("emulator-5554"), 0));
-        assert!(!client.stream_matches_device(Some("emulator-5556"), 2));
-        assert!(!client.stream_matches_device(None, 2));
+        assert!(client.can_reuse_stream(Some("emulator-5554"), 2));
+        assert!(!client.can_reuse_stream(Some("emulator-5554"), 0));
+        assert!(!client.can_reuse_stream(Some("emulator-5556"), 2));
+        assert!(!client.can_reuse_stream(None, 2));
         client.stream.as_mut().unwrap().device = None;
-        assert!(!client.stream_matches_device(Some("emulator-5554"), 2));
-        assert!(!client.stream_matches_device(None, 2));
+        assert!(!client.can_reuse_stream(Some("emulator-5554"), 2));
+        assert!(!client.can_reuse_stream(None, 2));
+    }
+
+    #[test]
+    fn separate_profile_clients_reuse_only_their_own_supported_stream() {
+        let mut first = client_without_process();
+        let mut second = client_without_process();
+        for (client, serial, size) in [
+            (&mut first, "first", (1280, 720)),
+            (&mut second, "second", (1920, 1080)),
+        ] {
+            client.stream = Some(StreamSession {
+                size,
+                device: Some((serial.into(), 0)),
+                control_mode: TouchControlMode::Scrcpy,
+                control: None,
+            });
+            client.recognition_context["stream"] =
+                serde_json::json!({"width":size.0, "height":size.1});
+            assert!(client.can_reuse_stream(Some(serial), 0));
+        }
+        assert!(!first.can_reuse_stream(Some("second"), 0));
+        assert!(!second.can_reuse_stream(Some("first"), 0));
+        for (size, accepted) in [
+            ((960, 540), false),
+            ((1600, 905), false),
+            ((1366, 768), false),
+            ((1600, 898), false),
+            ((1280, 720), true),
+            ((1600, 896), true),
+            ((1600, 900), true),
+            ((1600, 904), true),
+            ((1920, 1080), true),
+            ((1920, 1200), true),
+            ((2400, 1080), true),
+        ] {
+            first.stream.as_mut().unwrap().size = size;
+            assert_eq!(first.can_reuse_stream(Some("first"), 0), accepted);
+            first.stream.as_mut().unwrap().size = (size.1, size.0);
+            assert_eq!(first.can_reuse_stream(Some("first"), 0), accepted);
+            assert_eq!(second.stream_size(), Some((1920, 1080)));
+            assert_eq!(second.recognition_context["stream"]["height"], 1080);
+        }
     }
 
     #[test]
@@ -771,7 +905,7 @@ mod tests {
         assert!(client.stop_stream().is_err());
 
         assert_eq!(client.stream_size(), Some((1920, 1080)));
-        assert!(client.stream_matches_device(Some("device"), 2));
+        assert!(client.can_reuse_stream(Some("device"), 2));
         assert!(client
             .matching_stream(Some("device"), 2)
             .unwrap()
@@ -788,11 +922,11 @@ mod tests {
             control_mode: TouchControlMode::Scrcpy,
             control: None,
         });
-        assert!(client.stream_matches_device(Some("device"), 0));
+        assert!(client.can_reuse_stream(Some("device"), 0));
         client.touch_settings.lock().unwrap().mode = TouchControlMode::Adb;
-        assert!(!client.stream_matches_device(Some("device"), 0));
+        assert!(!client.can_reuse_stream(Some("device"), 0));
         client.stream.as_mut().unwrap().control_mode = TouchControlMode::Adb;
-        assert!(client.stream_matches_device(Some("device"), 0));
+        assert!(client.can_reuse_stream(Some("device"), 0));
     }
 
     #[test]

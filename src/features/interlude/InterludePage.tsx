@@ -574,16 +574,16 @@ export function InterludePage({
         craftEssenceGroups={[]}
         onCraftEssenceOpen={() => setCePickerOpen(true)}
         onOpenChange={setSupportSettingsOpen}
-        onConfirm={(next) => {
+        onConfirm={(patch) => {
           void saveConfig({
             ...config,
             support: {
               ...support,
-              servantLevelMin: next.servantLevel,
-              starMapScoreMin: next.starMapScore,
-              noblePhantasmLevelMin: next.npLevel,
-              skillLevelMins: next.skillLevels,
-              appendSkillLevelMins: next.appendSkillLevels,
+              ...(patch.supportServantLevelMin !== undefined && { servantLevelMin: patch.supportServantLevelMin }),
+              ...(patch.supportStarMapScoreMin !== undefined && { starMapScoreMin: patch.supportStarMapScoreMin }),
+              ...(patch.supportNoblePhantasmLevelMin !== undefined && { noblePhantasmLevelMin: patch.supportNoblePhantasmLevelMin }),
+              ...(patch.supportSkillLevelMins !== undefined && { skillLevelMins: patch.supportSkillLevelMins }),
+              ...(patch.supportAppendSkillLevelMins !== undefined && { appendSkillLevelMins: patch.supportAppendSkillLevelMins }),
             },
           });
           setSupportSettingsOpen(false);

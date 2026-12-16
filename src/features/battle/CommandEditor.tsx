@@ -33,7 +33,6 @@ interface CommandEditorProps {
   grandClass?: GrandClass;
   grandClassDefinition?: GrandClassDefinition;
   grandCardStrategy?: GrandCardStrategy;
-  grandCardPriorityEnabled?: boolean;
   turnAttackModesEnabled?: boolean;
   autoBattleTakeover?: boolean;
   autoBattleProfileId?: string | null;
@@ -55,7 +54,6 @@ export function CommandEditor({
   grandServants = [],
   grandClassDefinition,
   grandCardStrategy,
-  grandCardPriorityEnabled = false,
   turnAttackModesEnabled = false,
   autoBattleTakeover = false,
   autoBattleProfileId = null,
@@ -84,7 +82,6 @@ export function CommandEditor({
         grandServants={grandServants}
         grandClassDefinition={grandClassDefinition}
         grandCardStrategy={grandCardStrategy}
-        grandCardPriorityEnabled={grandCardPriorityEnabled}
         autoBattleTakeover={autoBattleTakeover}
         autoBattleProfileId={autoBattleProfileId}
         onAutoBattleChange={onAutoBattleChange}
@@ -117,7 +114,7 @@ export function CommandEditor({
         onChange={onAutoBattleChange}
       />
     )}
-    <BattleSceneBlock key={`${activeScene.id}:${activeTurn.id}:${step}`} scene={activeTurn}
+    <BattleSceneBlock key={`${projectId}:${activeScene.id}:${activeTurn.id}:${step}`} scene={activeTurn}
       previousSkillUsage={skillEditorLayout === "simple" ? preparationSkillUsageBeforeTurn(initialPartyMembers, scenes, activeIndex, activeTurnIndex) : undefined}
       partyServants={partyMembersToServants(activePartyMembers)} partyMembers={activePartyMembers}
       disableAutoSkillTargetRecognition={disableAutoSkillTargetRecognition} mysticCode={mysticCode} homeMasterCode={homeMasterCode} mysticCodeGender={mysticCodeGender}

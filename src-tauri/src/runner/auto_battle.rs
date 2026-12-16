@@ -303,16 +303,12 @@ impl Runner {
     /// 0-based index of the Grand turn currently being played. The Grand turn
     /// map counts executed turns, so after the startup turn it always points
     /// one past the turn whose cards are on screen.
-    fn grand_current_turn_index(&self, scene_index: usize) -> usize {
-        let executed_turns = *self
-            .battle
-            .advanced_turn_indices
-            .get(&scene_index)
-            .unwrap_or(&0);
-        if self.battle.advanced_startup_done.contains(&scene_index) {
-            executed_turns.saturating_sub(1)
+    fn grand_current_turn_index(&self, _scene_index: usize) -> usize {
+        let progress = self.battle.grand_progress();
+        if progress.started() {
+            progress.prepared_turns.saturating_sub(1)
         } else {
-            executed_turns
+            progress.prepared_turns
         }
     }
 
@@ -458,7 +454,7 @@ impl Runner {
             self.emit("Attack", "自动战斗：没有可用的指令卡，跳过");
             return Ok(());
         }
-        let party_ids = self.build_party_ids();
+        let party_ids = self.auto_attack_party_ids();
         self.emit(
             "Attack",
             &format!(
@@ -471,6 +467,25 @@ impl Runner {
             ),
         );
         self.tap_picks("Attack", &picks, cards, &party_ids)
+    }
+
+    /// Party slots whose command cards are on the Attack screen for the auto
+    /// chain. Normal mode uses the current frontline; Grand mode replays the
+    /// active scene's lineup changes.
+    pub(crate) fn auto_attack_party_ids(&self) -> [Option<u32>; 3] {
+        if self.advanced_mode {
+            self.advanced_scenes
+                .get(self.battle.current_scene_index)
+                .map(|scene| self.advanced_current_frontline(scene).0)
+                .unwrap_or_else(|| {
+                    frontline_party_ids_and_supports(&frontline_party_members(
+                        &self.build_full_party_members(),
+                    ))
+                    .0
+                })
+        } else {
+            frontline_party_ids_and_supports(&self.normal_current_party_members()).0
+        }
     }
 
     /// Parse the sidecar skill-slot response into per-slot presence flags.
@@ -1303,6 +1318,7 @@ mod tests {
         turn.attack_priority.push(AttackCard {
             id: "a".into(),
             card: Some("servant_1_np".into()),
+            command_code_id: None,
             member_id: None,
             servant_id: None,
             is_support: false,

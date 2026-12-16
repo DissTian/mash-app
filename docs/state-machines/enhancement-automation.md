@@ -3,7 +3,7 @@
 从者强化有两条独立实现：
 
 - **国服 · 多从者队列**：[servant_enhancement](../../src-tauri/src/servant_enhancement/) 与其命令 [automation/servant_enhancement.rs](../../src-tauri/src/commands/automation/servant_enhancement.rs)。主页「从者强化」卡片进入，后台持久化队列并逐个执行。
-- **日服 · 单目标旧流程**：[enhancement_runner.rs](../../src-tauri/src/enhancement_runner.rs) 及其同名目录，命令位于 [automation/enhancement.rs](../../src-tauri/src/commands/automation/enhancement.rs)。
+- **日服 · 单目标旧流程**：[enhancement_runner/mod.rs](../../src-tauri/src/enhancement_runner/mod.rs) 及其同名目录，命令位于 [automation/enhancement.rs](../../src-tauri/src/commands/automation/enhancement.rs)。
 
 两条流程都遵循[公共生命周期约定](README.md)。
 
@@ -197,6 +197,7 @@ stateDiagram-v2
 
 - 从者列表先确认最大显示密度；未命中时最多切换 3 次，再通过头像匹配目标。
 - 素材页用 OCR 确认仅筛选 EXP 素材，确认显示密度后选择 20 个素材。`text_filter_setting_type` 只证明筛选标签存在，不能证明 EXP 选项已启用。
+- 在 720p 和 900p 的视频流上，按 1080p 的参考尺寸放大从者等级数字区域，调试坐标映射回原帧。保留原有数字模板和识别阈值。
 - 等级达到上限后，仅检查再临入口；再临处于 `NotReady` 时停止，报告素材不足或状态不可执行。
 - 对话框 OCR 限定在中部文字区；等级和素材计数分别读取对应的小区域。
 

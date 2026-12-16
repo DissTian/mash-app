@@ -28,7 +28,6 @@ function renderHome(overrides: Partial<React.ComponentProps<typeof HomePage>> = 
       showEnhancement
       showRankUpQuest
       showInterlude
-      showServantEnhancement
       showAutoBattle
       onSelectFigure={onSelectFigure}
       onOpenTeam={vi.fn()}
@@ -91,11 +90,9 @@ describe("HomePage", () => {
       showSummon: false,
       showEnhancement: false,
       showRankUpQuest: false,
-      showServantEnhancement: false,
       showAutoBattle: false,
     });
     expect(screen.queryByRole("button", { name: "强化" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "从者强化" })).not.toBeInTheDocument();
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "工具" }));
     expect(screen.queryByRole("button", { name: "友情点召唤" })).not.toBeInTheDocument();
