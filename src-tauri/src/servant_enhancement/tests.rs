@@ -1,11 +1,15 @@
 use super::runner::{
-    ascension_wait_done, classify_screen, current_level_from_result, decide_main_action,
-    enhance_progress, filter_class_point, filter_rarity_point, grail_wait_done,
-    main_shows_empty_selection, parse_bare_level, level_reached_cap, read_level_from_ocr,
-    recommends_no_material, resolve_current_level_reads, resolve_level_reuse, text_point,
-    wait_outcome, CurrentLevelRead, EnhanceProgress, EntryOutcome, LevelResolution, MainAction,
+    ascension_wait_done, card_status_from_ocr, classify_screen, current_level_from_result,
+    decide_main_action, enhance_progress, face_template_rect, filter_class_point,
+    filter_rarity_point, grail_filter_rarity, grail_wait_done, main_shows_empty_selection,
+    level_reached_cap, parse_bare_level, read_level_from_ocr, recommends_no_material,
+    relative_rect, resolve_current_level_reads, resolve_level_reuse, text_point, wait_outcome,
+    CardLevelStatus, CurrentLevelRead, EnhanceProgress, EntryOutcome, LevelResolution, MainAction,
     Screen, SelectionFailure, SelectionOutcome, SelectionProgress, WaitFailure,
-    SERVANT_FACE_MATCH_CROP, TWO_EXP_FACE_MATCH_CROP,
+    CARD_LEVEL_STRIP, ENHANCE_MENU_SCROLL_DOWN_FROM, ENHANCE_MENU_SCROLL_DOWN_TO,
+    ENHANCE_MENU_SCROLL_TOP_FROM, ENHANCE_MENU_SCROLL_TOP_TO, GRAIL_MENU_ENTRY_REGION,
+    GRAIL_SELECT_FILTERED_THRESHOLD, SERVANT_FACE_MATCH_CROP, TWO_EXP_FACE_MATCH_CROP,
+    UPPER_FACE_MATCH_CROP,
 };
 use crate::screen::{EnhancementCurrentLevelResult, NormRect, OcrFragment, OcrRegionResult};
 use super::*;
@@ -327,6 +331,17 @@ fn enhancement_message_strip_covers_the_longest_cn_message() {
 fn selection_results_preserve_cancellation_and_real_scroll_count() {
     assert_eq!(SelectionOutcome::Selected.entry_outcome("黄飞虎"), None);
     assert_eq!(
+        SelectionOutcome::TargetReached { current: 120 }.entry_outcome("黄飞虎"),
+        None
+    );
+    assert_eq!(
+        SelectionOutcome::Failed("未能通过圣杯转临入口选中目标".into())
+            .entry_outcome("黄飞虎"),
+        Some(EntryOutcome::Skipped(
+            "未能通过圣杯转临入口选中目标".into()
+        ))
+    );
+    assert_eq!(
         SelectionOutcome::Cancelled.entry_outcome("黄飞虎"),
         Some(EntryOutcome::Cancelled)
     );
@@ -625,6 +640,12 @@ fn cn_screens_are_classified_from_ocr_text() {
     assert_eq!(classify_screen("已到达等级上限 请点击游戏界面"), Screen::Result);
     assert_eq!(classify_screen("筛选设定 仅在列表中显示选择的项目 稀有度 职阶 决定"), Screen::Filter);
     assert_eq!(classify_screen("从者强化 包含★3以上的素材！ 是否进行强化合成？ 取消 决定"), Screen::EnhanceConfirm);
+    assert_eq!(
+        classify_screen(
+            "请选择希望进行圣杯转临的从者 只有完成了最终再临，且等级成长至最高的从者才可进行圣杯转临。 持有从者 等级顺序"
+        ),
+        Screen::GrailSelect
+    );
     assert_eq!(classify_screen("请选择想要强化的从者 持有从者 378/1000 等级顺序"), Screen::Select);
     assert_eq!(classify_screen("强化用素材 请选择想在强化时使用的卡牌"), Screen::Main);
     assert_eq!(classify_screen("从者技能强化 概念礼装强化&进化"), Screen::EnhanceMenu);
@@ -634,6 +655,131 @@ fn cn_screens_are_classified_from_ocr_text() {
     assert_eq!(classify_screen("个人空间 召唤 商店 强化"), Screen::HomeOpen);
     assert_eq!(classify_screen("通知 活动报酬 菜单"), Screen::HomeClosed);
     assert_eq!(classify_screen("无法识别的画面"), Screen::Unknown);
+}
+
+#[test]
+fn card_status_reads_level_and_max_banner_separately() {
+    assert_eq!(
+        card_status_from_ocr(
+            "等级120/120",
+            &["等级&强化".to_string(), "达到最大".to_string()]
+        ),
+        CardLevelStatus {
+            maxed: true,
+            current: Some(120)
+        }
+    );
+    assert_eq!(
+        card_status_from_ocr("120/120", &["可以强化".to_string()]),
+        CardLevelStatus {
+            maxed: false,
+            current: Some(120)
+        }
+    );
+    // Full-width glyphs from OCR still normalize to an ASCII level pair.
+    assert_eq!(
+        card_status_from_ocr(
+            "等级１２０/１２０",
+            &["等级＆强化".to_string(), "达到最大".to_string()]
+        ),
+        CardLevelStatus {
+            maxed: true,
+            current: Some(120)
+        }
+    );
+    assert_eq!(
+        card_status_from_ocr("", &[]),
+        CardLevelStatus {
+            maxed: false,
+            current: None
+        }
+    );
+}
+
+#[test]
+fn face_template_rect_restores_card_art_from_a_crop_match() {
+    let center = (0.5, 0.5);
+    let template = face_template_rect(
+        (1920, 1080),
+        (167, 167),
+        center,
+        UPPER_FACE_MATCH_CROP,
+    )
+    .unwrap();
+    let width = 167.0 / 1920.0;
+    let height = 167.0 / 1080.0;
+    assert!((template.w - width).abs() < 1e-9);
+    assert!((template.h - height).abs() < 1e-9);
+    assert!(
+        (template.x - (center.0 - (UPPER_FACE_MATCH_CROP.x + UPPER_FACE_MATCH_CROP.w / 2.0) * width))
+            .abs()
+            < 1e-9
+    );
+    assert!(
+        (template.y - (center.1 - (UPPER_FACE_MATCH_CROP.y + UPPER_FACE_MATCH_CROP.h / 2.0) * height))
+            .abs()
+            < 1e-9
+    );
+
+    let level = relative_rect(template, CARD_LEVEL_STRIP);
+    assert!((level.w - CARD_LEVEL_STRIP.w * width).abs() < 1e-9);
+    assert!((level.h - CARD_LEVEL_STRIP.h * height).abs() < 1e-9);
+    assert!(face_template_rect((0, 1080), (167, 167), center, UPPER_FACE_MATCH_CROP).is_none());
+    assert!(face_template_rect((1920, 1080), (167, 167), (f64::NAN, 0.5), UPPER_FACE_MATCH_CROP).is_none());
+}
+
+#[test]
+fn enhance_menu_scroll_gestures_start_inside_the_right_side_list() {
+    // The character art occupies the left side; dragging at x=0.50 does not
+    // scroll the strengthen submenu at all.
+    for point in [
+        ENHANCE_MENU_SCROLL_TOP_FROM,
+        ENHANCE_MENU_SCROLL_TOP_TO,
+        ENHANCE_MENU_SCROLL_DOWN_FROM,
+        ENHANCE_MENU_SCROLL_DOWN_TO,
+    ] {
+        assert!(point.x >= 0.55 && point.x <= 0.95, "{point:?}");
+        assert!(point.y >= 0.20 && point.y <= 0.90, "{point:?}");
+    }
+    assert!(ENHANCE_MENU_SCROLL_DOWN_FROM.y > ENHANCE_MENU_SCROLL_DOWN_TO.y);
+    assert!(ENHANCE_MENU_SCROLL_TOP_FROM.y < ENHANCE_MENU_SCROLL_TOP_TO.y);
+}
+
+#[test]
+fn grail_menu_probe_reaches_the_bottom_of_the_scrolled_list() {
+    // The row can rest just above the bottom edge while the list continues to
+    // scroll; a probe ending at y=0.88 missed it in production.
+    assert!(GRAIL_MENU_ENTRY_REGION.y + GRAIL_MENU_ENTRY_REGION.h >= 0.97);
+    assert!(GRAIL_MENU_ENTRY_REGION.y <= 0.12);
+}
+
+#[test]
+fn grail_filtered_match_threshold_rejects_the_observed_false_positive() {
+    // A wrong card at 0.644 was clicked when the target was below the first
+    // screen; the real target matches around 0.97.
+    assert!(GRAIL_SELECT_FILTERED_THRESHOLD > 0.644);
+    assert!(GRAIL_SELECT_FILTERED_THRESHOLD < 0.972);
+}
+
+#[test]
+fn grail_picker_uses_the_shifted_rarity_for_shielder() {
+    let mut target = ServantEnhancementTarget {
+        entry_id: "1".into(),
+        servant_id: 1,
+        variant_key: "1".into(),
+        name_cn: "玛修".into(),
+        class_name: "Shielder".into(),
+        rarity: 4,
+        target_level: 90,
+        two_exp: false,
+        face_key: None,
+        face_template_paths: Vec::new(),
+    };
+    assert_eq!(grail_filter_rarity(&target), 5);
+    target.class_name = "Caster".into();
+    assert_eq!(grail_filter_rarity(&target), 4);
+    target.class_name = "盾兵".into();
+    assert_eq!(grail_filter_rarity(&target), 5);
 }
 
 #[test]
@@ -698,6 +844,9 @@ fn filter_class_point_accepts_catalog_class_names() {
     assert!(filter_class_point("saber").is_some());
     assert!(filter_class_point("骑兵").is_some());
     assert!(filter_class_point("MoonCancer").is_some());
+    let spaced = filter_class_point("Moon Cancer").expect("Moon Cancer class");
+    let compact = filter_class_point("MoonCancer").expect("MoonCancer class");
+    assert_eq!((spaced.x, spaced.y), (compact.x, compact.y));
     assert!(filter_class_point("unknown").is_none());
 }
 

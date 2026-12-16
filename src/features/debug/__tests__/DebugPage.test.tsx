@@ -970,6 +970,7 @@ describe("DebugPage", () => {
       servantId: 150,
       threshold: 0.6,
       twoExp: true,
+      upperFace: false,
       useLiveFrame: true,
       directSearchThreshold: 0.6,
     });
@@ -981,6 +982,25 @@ describe("DebugPage", () => {
     expect(
       screen.getByText(/从者列表密度：7 列（头像模板尺寸匹配）/),
     ).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("checkbox", { name: "上半脸（满级遮罩）" }),
+    );
+    expect(
+      screen.getByRole("checkbox", { name: "2EXP（左下角裁剪）" }),
+    ).not.toBeChecked();
+    await user.click(screen.getByRole("button", { name: "识别强化从者" }));
+
+    await waitFor(() => {
+      expect(invoke).toHaveBeenLastCalledWith("debug_find_enhancement_servant", {
+        servantId: 150,
+        threshold: 0.6,
+        twoExp: false,
+        upperFace: true,
+        useLiveFrame: true,
+        directSearchThreshold: 0.6,
+      });
+    });
   });
 
   it("records every debug action in the match history", async () => {

@@ -9,7 +9,8 @@ use super::*;
 use crate::adb::Adb;
 use crate::runner::LogLevel;
 use crate::screen::{
-    EnhancementCurrentLevelResult, NormRect, OcrFragment, OcrRegionResult, Point, SidecarClient,
+    EnhancementCurrentLevelResult, FindEnhancementServantGridResult, NormRect, OcrFragment,
+    OcrRegionResult, Point, SidecarClient,
 };
 use crate::touch::{self, TouchBackend};
 use std::sync::atomic::Ordering;
@@ -24,6 +25,7 @@ const SCREEN_HOME_OPEN: &str = "Menu";
 const SCREEN_ENHANCE_MENU: &str = "EnhanceMenu";
 const SCREEN_MAIN: &str = "ServantEnhance";
 const SCREEN_SELECT: &str = "ServantSelect";
+const SCREEN_GRAIL_SELECT: &str = "GrailSelect";
 const SCREEN_RECOMMEND: &str = "RecommendDialog";
 const SCREEN_RESULT: &str = "EnhanceResult";
 const SCREEN_OVERFLOW: &str = "OverflowDialog";
@@ -62,6 +64,16 @@ const ENHANCE_MENU_REGION: NormRect = NormRect {
     w: 0.35,
     h: 0.25,
 };
+// The strengthen submenu lives on the right side of the screen. Swiping at
+// the screen centre (x=0.50) drags the character art outside the list, so the
+// list does not scroll; keep the gesture inside the menu column.
+pub(super) const ENHANCE_MENU_SCROLL_TOP_FROM: Point = Point::new(0.75, 0.34);
+pub(super) const ENHANCE_MENU_SCROLL_TOP_TO: Point = Point::new(0.75, 0.82);
+pub(super) const ENHANCE_MENU_SCROLL_DOWN_FROM: Point = Point::new(0.75, 0.82);
+pub(super) const ENHANCE_MENU_SCROLL_DOWN_TO: Point = Point::new(0.75, 0.34);
+const ENHANCE_MENU_SCROLL_SETTLE_MS: u64 = 450;
+const ENHANCE_MENU_SCROLL_ATTEMPTS: u32 = 5;
+const ENHANCE_MENU_TOP_ATTEMPTS: u32 = 6;
 const ASCENSION_TITLE_REGION: NormRect = NormRect {
     x: 0.77,
     y: 0.0,
@@ -158,6 +170,52 @@ const SELECT_TITLE_REGION: NormRect = NormRect {
     w: 0.28,
     h: 0.10,
 };
+/// Grail-ascension servant picker title (top-left). The top-right title is
+/// still `圣杯转临`, so this unique line identifies the picker screen.
+const GRAIL_SELECT_TITLE_REGION: NormRect = NormRect {
+    x: 0.11,
+    y: 0.010,
+    w: 0.36,
+    h: 0.070,
+};
+/// The strengthen menu's `圣杯转临` row, searched while the menu is scrolled.
+/// The row can sit anywhere in the right-hand menu column, including at the
+/// bottom edge before the list reaches its end position.
+pub(super) const GRAIL_MENU_ENTRY_REGION: NormRect = NormRect {
+    x: 0.55,
+    y: 0.10,
+    w: 0.42,
+    h: 0.89,
+};
+const GRAIL_MENU_ENTRY_TEMPLATE: &str = "enhancement/grail_menu_entry";
+const GRAIL_SELECT_TITLE_TEMPLATE: &str = "enhancement/grail_select_title";
+/// The grail picker can contain many eligible servants even after filtering.
+/// A wrong card scored 0.644 when the target was below the first screen; the
+/// real target scores about 0.97, so keep a high floor before considering a
+/// hit and let the scroll loop continue when the target is not visible.
+pub(super) const GRAIL_SELECT_FILTERED_THRESHOLD: f64 = 0.80;
+// Text strips, relative to the matched face-template rectangle, used to read
+// the top level label and the two `等级&强化 / 达到最大` banner lines. Each
+// strip covers one OCR text line; a two-line crop makes the rec-only model
+// return only a fragment.
+pub(super) const CARD_LEVEL_STRIP: NormRect = NormRect {
+    x: 0.14,
+    y: 0.01,
+    w: 0.86,
+    h: 0.19,
+};
+const CARD_MAX_LINE1_STRIP: NormRect = NormRect {
+    x: 0.07,
+    y: 0.33,
+    w: 0.88,
+    h: 0.22,
+};
+const CARD_MAX_LINE2_STRIP: NormRect = NormRect {
+    x: 0.08,
+    y: 0.50,
+    w: 0.84,
+    h: 0.23,
+};
 const HOME_NOTICE_REGION: NormRect = NormRect {
     x: 0.0,
     y: 0.0,
@@ -218,6 +276,8 @@ pub(crate) const SERVANT_LIST_REGION: NormRect = NormRect {
     w: 0.74,
     h: 0.78,
 };
+/// Legacy centre band, retained for the CV debug page's A/B comparison.
+/// Production selection uses `UPPER_FACE_MATCH_CROP`.
 pub(crate) const SERVANT_FACE_MATCH_CROP: NormRect = NormRect {
     x: 0.195,
     y: 0.265,
@@ -234,6 +294,19 @@ pub(crate) const TWO_EXP_FACE_MATCH_CROP: NormRect = NormRect {
     y: 0.66,
     w: 0.30,
     h: 0.34,
+};
+/// Face band above the CN max-level status overlay
+/// (`等级&强化 / 达到最大`). The overlay covers the centre band that
+/// `SERVANT_FACE_MATCH_CROP` uses, so matching only the clean upper face is
+/// an occlusion-tolerant alternative. The band starts below the top
+/// `等级 current/max` label and ends before the banner, so it keeps the
+/// eyes/hair while excluding both UI overlays. This is the production default;
+/// the debug page can still select the legacy centre band for comparison.
+pub(crate) const UPPER_FACE_MATCH_CROP: NormRect = NormRect {
+    x: 0.20,
+    y: 0.20,
+    w: 0.81,
+    h: 0.20,
 };
 
 /// Bottom-left display-density button on the servant list. It cycles the list
@@ -393,6 +466,7 @@ pub(super) enum Screen {
     EnhanceMenu,
     Main,
     Select,
+    GrailSelect,
     Filter,
     Recommend,
     Result,
@@ -412,6 +486,7 @@ impl Screen {
             Self::EnhanceMenu => SCREEN_ENHANCE_MENU,
             Self::Main => SCREEN_MAIN,
             Self::Select => SCREEN_SELECT,
+            Self::GrailSelect => SCREEN_GRAIL_SELECT,
             Self::Filter => "Filter",
             Self::Recommend => SCREEN_RECOMMEND,
             Self::Result => SCREEN_RESULT,
@@ -709,6 +784,11 @@ pub(super) enum SelectionFailure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SelectionOutcome {
     Selected,
+    /// The target card is unselectable because its level/strengthening is maxed
+    /// and the OCR-confirmed level already meets the queue target.
+    TargetReached { current: u32 },
+    /// The target needs the grail path, but that path could not be completed.
+    Failed(String),
     NotFound { reason: SelectionFailure, scrolls: u32 },
     Cancelled,
 }
@@ -717,6 +797,8 @@ impl SelectionOutcome {
     pub(super) fn entry_outcome(self, name: &str) -> Option<EntryOutcome> {
         match self {
             Self::Selected => None,
+            Self::TargetReached { .. } => None,
+            Self::Failed(reason) => Some(EntryOutcome::Skipped(reason)),
             Self::Cancelled => Some(EntryOutcome::Cancelled),
             Self::NotFound { reason, scrolls } => {
                 let reason = match reason {
@@ -760,6 +842,25 @@ impl SelectionProgress {
     pub(super) fn failure(&self, reason: SelectionFailure) -> SelectionOutcome {
         SelectionOutcome::NotFound { reason, scrolls: self.scrolls }
     }
+}
+
+/// Result of searching the enhancement servant list for the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListLookup {
+    /// Target matched and the card was tapped.
+    Selected,
+    /// The target card's status overlay says it cannot be selected for normal
+    /// enhancement. `current_level` comes from the card's top level label when
+    /// the OCR read it.
+    MaxLevel { current_level: Option<u32> },
+    /// The target card is not in the current viewport.
+    NotFound,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct CardLevelStatus {
+    pub(super) maxed: bool,
+    pub(super) current: Option<u32>,
 }
 
 pub struct ServantEnhancementRunner {
@@ -946,7 +1047,9 @@ impl ServantEnhancementRunner {
                 Screen::Ascension | Screen::Grail => {
                     self.navigate(TOP_LEFT_BACK, "返回强化菜单")?
                 }
-                Screen::Select => self.navigate(TOP_LEFT_BACK, "关闭从者选择")?,
+                Screen::Select | Screen::GrailSelect => {
+                    self.navigate(TOP_LEFT_BACK, "关闭从者选择")?
+                }
                 Screen::Recommend => self.navigate(RECOMMEND_CLOSE, "关闭推荐选择")?,
                 Screen::Result | Screen::Overflow => self.handle_result_screen(screen)?,
                 Screen::GrailConfirm => {
@@ -986,14 +1089,29 @@ impl ServantEnhancementRunner {
         let selection = self.select_target(&target);
         let outcome = if self.is_cancelled() {
             EntryOutcome::Cancelled
-        } else if let Some(outcome) = selection?.entry_outcome(&target.name_cn) {
-            outcome
         } else {
-            let result = self.drive_entry(&target);
-            if self.is_cancelled() {
-                EntryOutcome::Cancelled
-            } else {
-                result?
+            match selection? {
+                SelectionOutcome::Selected => {
+                    let result = self.drive_entry(&target);
+                    if self.is_cancelled() {
+                        EntryOutcome::Cancelled
+                    } else {
+                        result?
+                    }
+                }
+                SelectionOutcome::TargetReached { current } => {
+                    if self.flow_test {
+                        EntryOutcome::FlowFinished(format!(
+                            "{} 已达到目标 Lv.{}（卡面 Lv.{current}）",
+                            target.name_cn, target.target_level
+                        ))
+                    } else {
+                        EntryOutcome::Completed
+                    }
+                }
+                other => other
+                    .entry_outcome(&target.name_cn)
+                    .unwrap_or(EntryOutcome::Cancelled),
             }
         };
         match &outcome {
@@ -1080,7 +1198,7 @@ impl ServantEnhancementRunner {
                     if !scale_checked {
                         // The face templates are sized for the 7-column grid;
                         // switch the list density before filtering/searching.
-                        self.ensure_seven_column_list()?;
+                        let _ = self.ensure_seven_column_list()?;
                         scale_checked = true;
                     }
                     if !filter_applied {
@@ -1113,11 +1231,25 @@ impl ServantEnhancementRunner {
                         return Ok(SelectionOutcome::Cancelled);
                     }
                     match found {
-                        Some(()) => {
+                        ListLookup::Selected => {
                             self.settle(900);
                             return Ok(SelectionOutcome::Selected);
                         }
-                        None => {
+                        ListLookup::MaxLevel { current_level } => {
+                            if let Some(current) = current_level {
+                                if current >= target.target_level {
+                                    return Ok(SelectionOutcome::TargetReached { current });
+                                }
+                            }
+                            if !self.select_target_via_grail(target)? {
+                                return Ok(SelectionOutcome::Failed(format!(
+                                    "{} 卡面已满级，需要圣杯转临，但未能通过圣杯转临入口选中目标",
+                                    target.name_cn
+                                )));
+                            }
+                            return Ok(SelectionOutcome::Selected);
+                        }
+                        ListLookup::NotFound => {
                             let Some(scroll) = progress.next_scroll() else {
                                 return Ok(progress.failure(SelectionFailure::ScrollLimit));
                             };
@@ -1136,6 +1268,15 @@ impl ServantEnhancementRunner {
                             self.settle(700);
                         }
                     }
+                }
+                Screen::GrailSelect => {
+                    if self.pick_target_in_grail_list(target)? {
+                        return Ok(SelectionOutcome::Selected);
+                    }
+                    return Ok(SelectionOutcome::Failed(format!(
+                        "{} 需要圣杯转临，但未能在圣杯转临列表中找到目标",
+                        target.name_cn
+                    )));
                 }
                 Screen::Recommend => {
                     self.navigate(RECOMMEND_CLOSE, "关闭推荐素材选择")?;
@@ -1163,6 +1304,14 @@ impl ServantEnhancementRunner {
     }
 
     fn apply_filter(&mut self, target: &ServantEnhancementTarget) -> Result<bool, String> {
+        self.apply_filter_with_rarity(target, target.rarity)
+    }
+
+    fn apply_filter_with_rarity(
+        &mut self,
+        target: &ServantEnhancementTarget,
+        rarity: u32,
+    ) -> Result<bool, String> {
         // The dialog changes the screen a lot; a luma change of the centre ROI
         // is a cheap "dialog opened" signal. If the frame barely changes, fall
         // back to the full OCR classifier so a differently themed dialog is
@@ -1194,7 +1343,7 @@ impl ServantEnhancementRunner {
         // toggle it back off.
         self.tap(FILTER_RESET, "重置筛选")?;
         self.settle(250);
-        let rarity = filter_rarity_point(target.rarity);
+        let rarity = filter_rarity_point(rarity);
         let class = filter_class_point(&target.class_name);
         // Angra Mainyu (0★) has no rarity radio in the dialog. Keep the class
         // filter instead of abandoning the filter entirely, so the Avenger list
@@ -1243,11 +1392,422 @@ impl ServantEnhancementRunner {
         )
     }
 
+    /// Read the matched card's top level label and max-level status banner.
+    /// The banner is a text overlay, so the rec-only model on card-relative
+    /// strips is enough and avoids a detection pass over the whole screen.
+    fn card_level_status(
+        &mut self,
+        result: &FindEnhancementServantGridResult,
+        crop: NormRect,
+    ) -> CardLevelStatus {
+        let Some(template) = face_template_rect(
+            (self.screen_w, self.screen_h),
+            self.template_size,
+            (result.x, result.y),
+            crop,
+        ) else {
+            return CardLevelStatus::default();
+        };
+        let strips = [
+            relative_rect(template, CARD_LEVEL_STRIP),
+            relative_rect(template, CARD_MAX_LINE1_STRIP),
+            relative_rect(template, CARD_MAX_LINE2_STRIP),
+        ];
+        let texts = match self.sidecar().recognize_strips(None, &strips) {
+            Ok(texts) => texts,
+            Err(error) => {
+                self.emit(
+                    SCREEN_SELECT,
+                    &format!("读取目标卡面等级/满级标记失败: {error}"),
+                    LogLevel::Warn,
+                );
+                return CardLevelStatus::default();
+            }
+        };
+        let level_text = texts.first().map(String::as_str).unwrap_or("");
+        let banner_texts: &[String] = if texts.len() > 1 { &texts[1..] } else { &[] };
+        let status = card_status_from_ocr(level_text, banner_texts);
+        self.emit(
+            SCREEN_SELECT,
+            &format!(
+                "目标卡面识别：等级 {}，满级标记 {}",
+                if level_text.is_empty() { "-" } else { level_text },
+                if status.maxed { "有" } else { "无" }
+            ),
+            LogLevel::Debug,
+        );
+        status
+    }
+
+    /// Turn a matched card into the next selection action. Maxed cards with
+    /// the `等级&强化达到最大` banner cannot be picked for normal enhancement;
+    /// return that status without tapping so the caller can take the grail
+    /// route. Ordinary cards are tapped here.
+    fn finish_list_match(
+        &mut self,
+        target: &ServantEnhancementTarget,
+        result: &FindEnhancementServantGridResult,
+        crop: NormRect,
+    ) -> Result<ListLookup, String> {
+        let status = self.card_level_status(result, crop);
+        if status.maxed {
+            let level = status
+                .current
+                .map(|level| format!("（Lv.{level}）"))
+                .unwrap_or_default();
+            self.emit(
+                SCREEN_SELECT,
+                &format!(
+                    "{} 卡面显示「等级&强化达到最大」{level}，不执行普通选择",
+                    target.name_cn
+                ),
+                LogLevel::Info,
+            );
+            return Ok(ListLookup::MaxLevel {
+                current_level: status.current,
+            });
+        }
+        self.tap(Point::new(result.x, result.y), "选择从者")?;
+        Ok(ListLookup::Selected)
+    }
+
+    /// Poll `detect` until one of the expected screens is visible. Used only
+    /// for transitions where the usual anchor is ambiguous (for example, both
+    /// the grail page and its picker show the same top-right title).
+    fn wait_for_any_screen(
+        &mut self,
+        expected: &[Screen],
+        timeout: Duration,
+    ) -> Result<Option<Screen>, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.is_cancelled() {
+                return Ok(None);
+            }
+            let (screen, _) = self.detect()?;
+            if expected.contains(&screen) {
+                return Ok(Some(screen));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            self.settle(250);
+        }
+    }
+
+    /// Close the enhancement picker and its main page until the strengthen
+    /// menu is visible again.
+    fn back_out_to_enhance_menu(&mut self) -> Result<bool, String> {
+        for _ in 0..NAV_MAX_TICKS {
+            if self.is_cancelled() {
+                return Ok(false);
+            }
+            let (screen, _) = self.detect()?;
+            match screen {
+                Screen::EnhanceMenu => return Ok(true),
+                Screen::Select | Screen::GrailSelect | Screen::Main => {
+                    self.tap(TOP_LEFT_BACK, "关闭强化页面")?;
+                    self.settle(600);
+                }
+                Screen::Grail => self.navigate(TOP_LEFT_BACK, "关闭圣杯转临")?,
+                Screen::Filter => self.navigate(FILTER_CANCEL, "关闭筛选")?,
+                Screen::Recommend => self.navigate(RECOMMEND_CLOSE, "关闭推荐选择")?,
+                Screen::EnhanceConfirm => {
+                    self.navigate(ENHANCE_CONFIRM_CANCEL, "取消强化确认")?
+                }
+                Screen::GrailConfirm => {
+                    self.navigate(GRAIL_CONFIRM_CANCEL, "取消圣杯转临确认")?
+                }
+                Screen::Result | Screen::Overflow => self.handle_result_screen(screen)?,
+                Screen::Unknown => self.settle(400),
+                // Leaving the enhancement flow entirely; this detour only
+                // expects Select → Main → EnhanceMenu.
+                Screen::Ascension | Screen::HomeOpen | Screen::HomeClosed => return Ok(false),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Scroll the strengthen menu and locate the `圣杯转临` row. The template
+    /// is calibrated for 1920-wide enhancement probes. The menu can keep the
+    /// last scroll position, so return to the top and scan down from there.
+    fn locate_grail_menu_entry(&mut self) -> Result<Option<Point>, String> {
+        let probe = |runner: &mut Self| -> Result<Option<Point>, String> {
+            runner.probe_template_point(
+                GRAIL_MENU_ENTRY_TEMPLATE,
+                GRAIL_MENU_ENTRY_REGION,
+                0.80,
+            )
+        };
+        if let Some(point) = probe(self)? {
+            return Ok(Some(point));
+        }
+        // Return to the top of the submenu, then drag downward through the
+        // entries.
+        self.scroll_enhance_menu_top()?;
+        if let Some(point) = probe(self)? {
+            return Ok(Some(point));
+        }
+        for _ in 0..ENHANCE_MENU_SCROLL_ATTEMPTS {
+            self.swipe(
+                ENHANCE_MENU_SCROLL_DOWN_FROM,
+                ENHANCE_MENU_SCROLL_DOWN_TO,
+                400,
+                "强化菜单向下滚动",
+            )?;
+            self.settle_enhance_menu_scroll();
+            if let Some(point) = probe(self)? {
+                return Ok(Some(point));
+            }
+        }
+        // A template miss should not stop the flow if OCR can still read the
+        // row label.
+        if let Some(point) = self.find_text_point("圣杯转临")? {
+            self.emit(
+                SCREEN_ENHANCE_MENU,
+                "强化菜单未匹配到圣杯转临模板，按 OCR 文本位置进入",
+                LogLevel::Warn,
+            );
+            return Ok(Some(point));
+        }
+        Ok(None)
+    }
+
+    /// Strengthen menu → grail page → grail servant picker.
+    fn open_grail_picker_from_menu(&mut self) -> Result<bool, String> {
+        let Some(point) = self.locate_grail_menu_entry()? else {
+            self.emit(
+                SCREEN_ENHANCE_MENU,
+                "强化菜单中未找到「圣杯转临」入口",
+                LogLevel::Warn,
+            );
+            return Ok(false);
+        };
+        self.tap(point, "进入圣杯转临")?;
+        self.settle(800);
+        let Some(screen) =
+            self.wait_for_any_screen(&[Screen::Grail, Screen::GrailSelect], Duration::from_secs(4))?
+        else {
+            self.emit(
+                SCREEN_GRAIL,
+                "点击圣杯转临后未进入圣杯转临界面",
+                LogLevel::Warn,
+            );
+            return Ok(false);
+        };
+        if screen == Screen::Grail {
+            self.tap(SERVANT_SELECT_PLUS, "选择圣杯转临从者")?;
+            self.settle(800);
+            if self
+                .wait_for_any_screen(&[Screen::GrailSelect], Duration::from_secs(4))?
+                .is_none()
+            {
+                self.emit(
+                    SCREEN_GRAIL_SELECT,
+                    "未能打开圣杯转临选人列表",
+                    LogLevel::Warn,
+                );
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Prepare the grail picker list and select the target there. Returns true
+    /// once the game is back on the grail page with the target selected.
+    fn pick_target_in_grail_list(
+        &mut self,
+        target: &ServantEnhancementTarget,
+    ) -> Result<bool, String> {
+        let mut scale_checked = false;
+        let mut filter_applied = false;
+        let mut scrolls = 0_u32;
+        for _ in 0..NAV_MAX_TICKS {
+            if self.is_cancelled() {
+                return Ok(false);
+            }
+            let (screen, _) = self.detect()?;
+            match screen {
+                Screen::GrailSelect => {
+                    if !scale_checked {
+                        if !self.ensure_seven_column_list()? {
+                            self.emit(
+                                SCREEN_GRAIL_SELECT,
+                                "无法确认圣杯转临列表为 7 列显示，放弃本次选择",
+                                LogLevel::Warn,
+                            );
+                            return Ok(false);
+                        }
+                        scale_checked = true;
+                    }
+                    if !filter_applied {
+                        let rarity = grail_filter_rarity(target);
+                        if self.apply_filter_with_rarity(target, rarity)? {
+                            filter_applied = true;
+                            self.settle(700);
+                        }
+                        if self.is_cancelled() {
+                            return Ok(false);
+                        }
+                    }
+                    let threshold = if filter_applied {
+                        GRAIL_SELECT_FILTERED_THRESHOLD
+                    } else {
+                        0.85
+                    };
+                    if self.find_target_in_grail_list(target, threshold)? {
+                        self.settle(800);
+                        if self
+                            .wait_for_any_screen(&[Screen::Grail], Duration::from_secs(4))?
+                            .is_some()
+                        {
+                            return Ok(true);
+                        }
+                        self.emit(
+                            SCREEN_GRAIL_SELECT,
+                            &format!(
+                                "{} 在圣杯转临列表点击后未进入圣杯转临界面",
+                                target.name_cn
+                            ),
+                            LogLevel::Warn,
+                        );
+                        return Ok(false);
+                    }
+                    if scrolls >= SELECT_MAX_SCROLLS {
+                        return Ok(false);
+                    }
+                    scrolls += 1;
+                    self.emit(
+                        SCREEN_GRAIL_SELECT,
+                        &format!("圣杯转临列表向上滑动（{scrolls}/{SELECT_MAX_SCROLLS}）"),
+                        LogLevel::Debug,
+                    );
+                    self.swipe(
+                        LIST_SCROLL_FROM,
+                        LIST_SCROLL_TO,
+                        2000,
+                        "查找圣杯转临从者",
+                    )?;
+                    self.settle(700);
+                }
+                Screen::Filter => self.tap(FILTER_CANCEL, "关闭筛选")?,
+                Screen::Unknown => self.settle(500),
+                _ => self.settle(400),
+            }
+        }
+        Ok(false)
+    }
+
+    /// The max-level card cannot be selected in the enhancement picker. Exit
+    /// to the strengthen menu and select the target through 圣杯转临 instead.
+    fn select_target_via_grail(
+        &mut self,
+        target: &ServantEnhancementTarget,
+    ) -> Result<bool, String> {
+        self.emit(
+            SCREEN_SELECT,
+            &format!("{} 从圣杯转临入口选择目标", target.name_cn),
+            LogLevel::Info,
+        );
+        if !self.back_out_to_enhance_menu()? {
+            self.emit(
+                SCREEN_SELECT,
+                "未能回到强化菜单，无法进入圣杯转临",
+                LogLevel::Warn,
+            );
+            return Ok(false);
+        }
+        if !self.open_grail_picker_from_menu()? {
+            let _ = self.back_out_to_enhance_menu();
+            return Ok(false);
+        }
+        let picked = self.pick_target_in_grail_list(target)?;
+        if !picked {
+            // Leave the next queue entry with a screen it can navigate from.
+            let _ = self.back_out_to_enhance_menu();
+        }
+        Ok(picked)
+    }
+
+    fn find_target_in_grail_list(
+        &mut self,
+        target: &ServantEnhancementTarget,
+        threshold: f64,
+    ) -> Result<bool, String> {
+        self.trace_begin("查找圣杯转临目标", "cv");
+        let paths: Vec<std::path::PathBuf> = target
+            .face_template_paths
+            .iter()
+            .map(|(_, path)| path.clone())
+            .collect();
+        if paths.is_empty() {
+            return Ok(false);
+        }
+        let template_size = self.template_size;
+        if target.two_exp {
+            let corner = self.search_servant_list(
+                &paths,
+                TWO_EXP_FACE_MATCH_CROP,
+                None,
+                threshold.max(0.72),
+                Some(template_size),
+            );
+            if let Ok(result) = corner {
+                if result.found {
+                    self.emit(
+                        SCREEN_GRAIL_SELECT,
+                        &format!(
+                            "圣杯转临列表命中 2EXP 左下角模板 {}（score {:.3}）",
+                            target.name_cn, result.score
+                        ),
+                        LogLevel::Info,
+                    );
+                    self.tap(Point::new(result.x, result.y), "选择圣杯转临从者")?;
+                    return Ok(true);
+                }
+            }
+        }
+        let timer = self.trace_timer();
+        let result = self
+            .search_servant_list(
+                &paths,
+                UPPER_FACE_MATCH_CROP,
+                None,
+                threshold,
+                Some(template_size),
+            )
+            .map_err(|err| format!("圣杯转临列表头像匹配失败: {err}"));
+        if let Some(timer) = timer {
+            self.trace_tool(
+                "cv",
+                "cv:find_enhancement_servant_grid (grail)",
+                timer.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+        let result = result?;
+        self.emit(
+            SCREEN_GRAIL_SELECT,
+            &format!(
+                "圣杯转临列表查找 {}：best={:.3} reason={}",
+                target.name_cn,
+                result.score,
+                result.diagnostics.fail_reason.as_deref().unwrap_or("none")
+            ),
+            LogLevel::Debug,
+        );
+        if result.found {
+            self.tap(Point::new(result.x, result.y), "选择圣杯转临从者")?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     fn find_target_in_list(
         &mut self,
         target: &ServantEnhancementTarget,
         threshold: f64,
-    ) -> Result<Option<()>, String> {
+    ) -> Result<ListLookup, String> {
         self.trace_begin("查找目标从者", "cv");
         let paths: Vec<std::path::PathBuf> = target
             .face_template_paths
@@ -1255,7 +1815,7 @@ impl ServantEnhancementRunner {
             .map(|(_, path)| path.clone())
             .collect();
         if paths.is_empty() {
-            return Ok(None);
+            return Ok(ListLookup::NotFound);
         }
 
         let template_size = self.template_size;
@@ -1291,14 +1851,13 @@ impl ServantEnhancementRunner {
                         ),
                         LogLevel::Info,
                     );
-                    self.tap(Point::new(result.x, result.y), "选择从者")?;
-                    return Ok(Some(()));
+                    return self.finish_list_match(target, &result, TWO_EXP_FACE_MATCH_CROP);
                 }
                 Ok(result) => {
                     self.emit(
                         SCREEN_SELECT,
                         &format!(
-                            "2EXP 左下角未命中 {}（score {:.3}），回退普通模板",
+                            "2EXP 左下角未命中 {}（score {:.3}），回退上半脸模板",
                             target.name_cn, result.score
                         ),
                         LogLevel::Debug,
@@ -1307,7 +1866,7 @@ impl ServantEnhancementRunner {
                 Err(err) => {
                     self.emit(
                         SCREEN_SELECT,
-                        &format!("2EXP 左下角匹配失败: {err}，回退普通模板"),
+                        &format!("2EXP 左下角匹配失败: {err}，回退上半脸模板"),
                         LogLevel::Debug,
                     );
                 }
@@ -1318,7 +1877,7 @@ impl ServantEnhancementRunner {
         let result = self
             .search_servant_list(
                 &paths,
-                SERVANT_FACE_MATCH_CROP,
+                UPPER_FACE_MATCH_CROP,
                 None,
                 threshold,
                 Some(template_size),
@@ -1350,10 +1909,9 @@ impl ServantEnhancementRunner {
             LogLevel::Debug,
         );
         if result.found {
-            self.tap(Point::new(result.x, result.y), "选择从者")?;
-            Ok(Some(()))
+            self.finish_list_match(target, &result, UPPER_FACE_MATCH_CROP)
         } else {
-            Ok(None)
+            Ok(ListLookup::NotFound)
         }
     }
 
@@ -1547,17 +2105,46 @@ impl ServantEnhancementRunner {
                 Screen::Select => {
                     unknown = 0;
                     if !scale_checked {
-                        self.ensure_seven_column_list()?;
+                        let _ = self.ensure_seven_column_list()?;
                         scale_checked = true;
                     }
                     match self.find_target_in_list(target, 0.85)? {
-                        Some(()) => {
+                        ListLookup::Selected => {
                             self.settle(900);
                         }
-                        None => {
+                        ListLookup::MaxLevel { current_level } => {
+                            if let Some(current) = current_level {
+                                if current >= target.target_level {
+                                    if self.flow_test {
+                                        return Ok(EntryOutcome::FlowFinished(format!(
+                                            "{} 已达到目标 Lv.{}（卡面 Lv.{current}）",
+                                            target.name_cn, target.target_level
+                                        )));
+                                    }
+                                    return Ok(EntryOutcome::Completed);
+                                }
+                            }
+                            if !self.select_target_via_grail(target)? {
+                                return Ok(EntryOutcome::Skipped(format!(
+                                    "{} 卡面已满级，需要圣杯转临，但未能通过圣杯转临入口选中目标",
+                                    target.name_cn
+                                )));
+                            }
+                            continue;
+                        }
+                        ListLookup::NotFound => {
                             self.swipe(LIST_SCROLL_FROM, LIST_SCROLL_TO, 2000, "查找从者")?;
                             self.settle(700);
                         }
+                    }
+                }
+                Screen::GrailSelect => {
+                    unknown = 0;
+                    if !self.pick_target_in_grail_list(target)? {
+                        return Ok(EntryOutcome::Skipped(format!(
+                            "{} 需要圣杯转临，但未能在圣杯转临列表中找到目标",
+                            target.name_cn
+                        )));
                     }
                 }
                 Screen::Recommend => {
@@ -1582,6 +2169,26 @@ impl ServantEnhancementRunner {
                 }
                 Screen::Grail => {
                     unknown = 0;
+                    // The max-level detour selects targets through the grail
+                    // picker even in the partial flow-test stages. Do not run
+                    // the grail action itself in stages that must stop before
+                    // or exclude transfers.
+                    match self.flow_stage {
+                        ServantEnhancementFlowStage::SelectServant => {
+                            return Ok(EntryOutcome::FlowFinished(format!(
+                                "已选择从者 {}（满级，已在圣杯转临页）",
+                                target.name_cn
+                            )));
+                        }
+                        ServantEnhancementFlowStage::EnhanceToCap => {
+                            return Ok(EntryOutcome::FlowFinished(format!(
+                                "{} 已强化到当前上限",
+                                target.name_cn
+                            )));
+                        }
+                        ServantEnhancementFlowStage::Full
+                        | ServantEnhancementFlowStage::AscensionOrGrail => {}
+                    }
                     if let Some(reason) = self.handle_grail(target)? {
                         return Ok(EntryOutcome::Skipped(reason));
                     }
@@ -2509,12 +3116,13 @@ impl ServantEnhancementRunner {
     /// Classify the current screen from a handful of fast template probes.
     /// Returns `None` when no anchor matches (caller falls back to full OCR).
     fn probe_screen(&mut self) -> Result<Option<Screen>, String> {
-        let probes: [(&str, NormRect, Screen); 12] = [
+        let probes: [(&str, NormRect, Screen); 13] = [
             ("enhancement/recommend_title", RECOMMEND_TITLE_REGION, Screen::Recommend),
             ("enhancement/grail_confirm_title", GRAIL_CONFIRM_TITLE_REGION, Screen::GrailConfirm),
             ("enhancement/dialog_confirm_title", CONFIRM_TITLE_REGION, Screen::EnhanceConfirm),
             ("enhancement/overflow_title", OVERFLOW_TITLE_REGION, Screen::Overflow),
             ("enhancement/result_click_prompt", RESULT_PROMPT_REGION, Screen::Result),
+            (GRAIL_SELECT_TITLE_TEMPLATE, GRAIL_SELECT_TITLE_REGION, Screen::GrailSelect),
             ("enhancement/select_title", SELECT_TITLE_REGION, Screen::Select),
             ("enhancement/screen_servant_enhance_title", SERVANT_ENHANCE_TITLE_REGION, Screen::Main),
             ("enhancement/ascension_title", ASCENSION_TITLE_REGION, Screen::Ascension),
@@ -2696,13 +3304,15 @@ impl ServantEnhancementRunner {
         })
     }
 
-    /// Make sure the servant list is in its 7-column layout. The list cycles
-    /// through three display densities (5/6/7 columns); the portrait size and
-    /// `SERVANT_FACE_MATCH_CROP` are only calibrated for the densest one. The
-    /// bottom-left button shows a 4×4 grid icon (`button_scale_level_3`)
-    /// exactly in that state, so tap it until the icon matches.
-    fn ensure_seven_column_list(&mut self) -> Result<(), String> {
-        for attempt in 0..=LIST_SCALE_BUTTON_MAX_TAPS {
+    /// Poll for the 7-column display button for a bounded time. A tap only
+    /// requests the density change; the game applies it a moment later, and
+    /// probing once immediately after the tap can miss the new icon.
+    fn wait_for_seven_column_button(&mut self, timeout_ms: u64) -> Result<bool, String> {
+        let started = Instant::now();
+        loop {
+            if self.is_cancelled() {
+                return Ok(false);
+            }
             if self
                 .probe_template_point_at(
                     LIST_SCALE_BUTTON_TEMPLATE,
@@ -2712,14 +3322,33 @@ impl ServantEnhancementRunner {
                 )?
                 .is_some()
             {
+                return Ok(true);
+            }
+            if started.elapsed() >= Duration::from_millis(timeout_ms) {
+                return Ok(false);
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+    }
+
+    /// Make sure the servant list is in its 7-column layout. The list cycles
+    /// through three display densities (5/6/7 columns); the portrait size and
+    /// `SERVANT_FACE_MATCH_CROP` are only calibrated for the densest one. The
+    /// bottom-left button shows a 4×4 grid icon (`button_scale_level_3`)
+    /// exactly in that state, so tap it until the icon matches.
+    fn ensure_seven_column_list(&mut self) -> Result<bool, String> {
+        for attempt in 0..=LIST_SCALE_BUTTON_MAX_TAPS {
+            let timeout_ms = if attempt == 0 { 800 } else { 2200 };
+            if self.wait_for_seven_column_button(timeout_ms)? {
                 if attempt > 0 {
+                    self.settle(300);
                     self.emit(
                         SCREEN_SELECT,
                         "从者列表已切换为 7 列显示",
                         LogLevel::Info,
                     );
                 }
-                return Ok(());
+                return Ok(true);
             }
             if attempt == LIST_SCALE_BUTTON_MAX_TAPS {
                 break;
@@ -2740,10 +3369,10 @@ impl ServantEnhancementRunner {
         }
         self.emit(
             SCREEN_SELECT,
-            "未能确认从者列表为 7 列，继续按 7 列搜索",
+            "未能确认从者列表为 7 列",
             LogLevel::Warn,
         );
-        Ok(())
+        Ok(false)
     }
 
     /// Poll a small region every 20 ms until the template appears (or timeout).
@@ -2812,17 +3441,42 @@ impl ServantEnhancementRunner {
             .is_some())
     }
 
-    /// Scroll the strengthen submenu back to the top so its 从者强化 entry is on
-    /// screen again.
+    /// Scroll the strengthen submenu until its 从者强化 entry is visible again.
+    /// The submenu holds more entries than fit on screen and may be left at the
+    /// bottom by a previous run, so the number of swipes is not fixed to two.
     fn scroll_enhance_menu_top(&mut self) -> Result<(), String> {
-        self.swipe(
-            Point::new(0.50, 0.34),
-            Point::new(0.50, 0.82),
-            400,
-            "强化菜单回到顶部",
-        )?;
-        self.settle(400);
+        for attempt in 0..=ENHANCE_MENU_TOP_ATTEMPTS {
+            if self
+                .probe_template_point(
+                    "enhancement/menu_servant_enhance",
+                    ENHANCE_MENU_REGION,
+                    0.80,
+                )?
+                .is_some()
+            {
+                return Ok(());
+            }
+            if attempt == ENHANCE_MENU_TOP_ATTEMPTS {
+                break;
+            }
+            self.swipe(
+                ENHANCE_MENU_SCROLL_TOP_FROM,
+                ENHANCE_MENU_SCROLL_TOP_TO,
+                400,
+                "强化菜单回到顶部",
+            )?;
+            self.settle_enhance_menu_scroll();
+        }
         Ok(())
+    }
+
+    /// Let a strengthen-menu swipe finish before reading or swiping again.
+    /// `settle` samples only the centre of the frame, which barely overlaps the
+    /// right-hand menu, so it can return while the list is still flinging; the
+    /// fixed beat keeps the next gesture from arriving mid-animation.
+    fn settle_enhance_menu_scroll(&mut self) {
+        thread::sleep(Duration::from_millis(ENHANCE_MENU_SCROLL_SETTLE_MS));
+        self.settle(400);
     }
 
     /// Strengthen → servant enhance: tap the detected entry, then poll for the
@@ -3153,6 +3807,54 @@ pub(super) fn text_point(fragments: &[OcrFragment], label: &str) -> Option<Point
         })
 }
 
+/// Convert a rect expressed relative to a parent rect into screen coordinates.
+pub(super) fn relative_rect(parent: NormRect, relative: NormRect) -> NormRect {
+    NormRect {
+        x: parent.x + relative.x * parent.w,
+        y: parent.y + relative.y * parent.h,
+        w: relative.w * parent.w,
+        h: relative.h * parent.h,
+    }
+}
+
+/// Recover the full face-template rectangle from a match of one of its crops.
+/// The sidecar reports the centre of the matched crop, so adding back the crop
+/// offset recovers the original card-art template placement.
+pub(super) fn face_template_rect(
+    screen_size: (u32, u32),
+    template_size: (u32, u32),
+    center: (f64, f64),
+    crop: NormRect,
+) -> Option<NormRect> {
+    if screen_size.0 == 0
+        || screen_size.1 == 0
+        || template_size.0 == 0
+        || template_size.1 == 0
+        || !center.0.is_finite()
+        || !center.1.is_finite()
+    {
+        return None;
+    }
+    let width = template_size.0 as f64 / screen_size.0 as f64;
+    let height = template_size.1 as f64 / screen_size.1 as f64;
+    Some(NormRect {
+        x: center.0 - (crop.x + crop.w / 2.0) * width,
+        y: center.1 - (crop.y + crop.h / 2.0) * height,
+        w: width,
+        h: height,
+    })
+}
+
+pub(super) fn card_status_from_ocr(level_text: &str, banner_texts: &[String]) -> CardLevelStatus {
+    let level = normalize_text(level_text);
+    let current = parse_bare_level(&level).map(|(current, _max)| current);
+    let maxed = banner_texts.iter().any(|text| {
+        let text = normalize_text(text);
+        text.contains("达到最大") || text.contains("等级&强化")
+    });
+    CardLevelStatus { maxed, current }
+}
+
 pub(super) fn filter_rarity_point(rarity: u32) -> Option<Point> {
     Some(match rarity {
         5 => FILTER_RARITY_5,
@@ -3166,7 +3868,16 @@ pub(super) fn filter_rarity_point(rarity: u32) -> Option<Point> {
 }
 
 pub(super) fn filter_class_point(class_name: &str) -> Option<Point> {
-    let name = class_name.trim().to_ascii_lowercase();
+    // Queue entries store class names from the catalog, where Moon Cancer has
+    // an ASCII space while the in-game filter option and the asset field use
+    // MoonCancer/moonCancer. Strip whitespace (and common separators) before
+    // matching so both forms select 月之癌.
+    let name = class_name
+        .split_whitespace()
+        .collect::<String>()
+        .to_ascii_lowercase()
+        .replace('_', "")
+        .replace('-', "");
     Some(match name.as_str() {
         "剑士" | "saber" => FILTER_CLASS_SABER,
         "弓兵" | "archer" => FILTER_CLASS_ARCHER,
@@ -3185,6 +3896,17 @@ pub(super) fn filter_class_point(class_name: &str) -> Option<Point> {
         "兽" | "beast" => FILTER_CLASS_BEAST,
         _ => return None,
     })
+}
+
+/// The grail picker classifies Mash's rarity differently from the normal
+/// enhancement list; its filter row is the 5★ row for the 4★ Shielder.
+pub(super) fn grail_filter_rarity(target: &ServantEnhancementTarget) -> u32 {
+    let class = target.class_name.trim().to_ascii_lowercase();
+    if class == "shielder" || class == "盾兵" {
+        (target.rarity + 1).min(5)
+    } else {
+        target.rarity
+    }
 }
 
 /// The recommend dialog answered 执行 with `未发现符合条件的从者（经验值）`:
@@ -3226,6 +3948,9 @@ pub(super) fn classify_screen(text: &str) -> Screen {
         || (text.contains("稀有度") && text.contains("职阶") && text.contains("决定"))
     {
         return Screen::Filter;
+    }
+    if text.contains("请选择希望进行圣杯转临的从者") {
+        return Screen::GrailSelect;
     }
     if text.contains("请选择想要强化的从者")
         || text.contains("持有从者")
@@ -3337,7 +4062,6 @@ pub(super) fn read_level_from_ocr(ocr: &OcrRegionResult) -> Option<(u32, u32)> {
     level
 }
 
-#[cfg(test)]
 pub(super) fn parse_bare_level(text: &str) -> Option<(u32, u32)> {
     let chars: Vec<char> = text.chars().collect();
     let mut best: Option<(u32, u32)> = None;

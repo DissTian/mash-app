@@ -59,3 +59,9 @@ sidecar/cv-code/training/digit_classifier/runs/
 
 # Codex
 .codex/environments/
+
+.dsh/
+.trae/
+dev/
+.gitignore
+docs/todo.md

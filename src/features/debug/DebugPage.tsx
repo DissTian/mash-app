@@ -282,6 +282,9 @@ function DebugPageContent({
   const [enhancementTwoExp, setEnhancementTwoExp] = useState(
     initialPrefs.enhancementTwoExp === true
   );
+  const [enhancementUpperFace, setEnhancementUpperFace] = useState(
+    initialPrefs.enhancementUpperFace === true
+  );
   const [enhancementUseLiveFrame, setEnhancementUseLiveFrame] = useState(
     initialPrefs.enhancementUseLiveFrame === true
   );
@@ -438,6 +441,7 @@ function DebugPageContent({
       enhancementServantId,
       enhancementServantThreshold,
       enhancementTwoExp,
+      enhancementUpperFace,
       enhancementUseLiveFrame,
       showDigitRecognitionRegions,
       visibleCoordGroups: visibleCoordGroupIds,
@@ -470,6 +474,7 @@ function DebugPageContent({
     enhancementServantId,
     enhancementServantThreshold,
     enhancementTwoExp,
+    enhancementUpperFace,
     enhancementUseLiveFrame,
     showDigitRecognitionRegions,
     visibleCoordGroupIds,
@@ -709,8 +714,13 @@ function DebugPageContent({
       return;
     }
     setFindingEnhancementServant(true);
+    const cropLabel = enhancementUpperFace
+      ? "上半脸"
+      : enhancementTwoExp
+        ? "2EXP 左下角"
+        : "旧中段（仅调试对比）";
     log(
-      `调用 debug_find_enhancement_servant (servant=${displayServantName(enhancementServantId)}, threshold=${parsedEnhancementServantThreshold})`
+      `调用 debug_find_enhancement_servant (servant=${displayServantName(enhancementServantId)}, threshold=${parsedEnhancementServantThreshold}, crop=${cropLabel})`
     );
     try {
       const result = await debugTiming.run("强化从者头像识别", () =>
@@ -720,6 +730,7 @@ function DebugPageContent({
             servantId: enhancementServantId,
             threshold: parsedEnhancementServantThreshold,
             twoExp: enhancementTwoExp,
+            upperFace: enhancementUpperFace,
             useLiveFrame: enhancementUseLiveFrame,
             directSearchThreshold: parsedEnhancementServantThreshold,
           }
@@ -783,6 +794,7 @@ function DebugPageContent({
     enhancementServantId,
     parsedEnhancementServantThreshold,
     enhancementTwoExp,
+    enhancementUpperFace,
     enhancementUseLiveFrame,
     displayServantName,
     log,
@@ -1848,11 +1860,24 @@ function DebugPageContent({
               <label className="debug-coord-toggle">
                 <Checkbox
                   checked={enhancementTwoExp}
-                  onCheckedChange={(checked) =>
-                    setEnhancementTwoExp(checked === true)
-                  }
+                  onCheckedChange={(checked) => {
+                    const on = checked === true;
+                    setEnhancementTwoExp(on);
+                    if (on) setEnhancementUpperFace(false);
+                  }}
                 />
                 <Text size="1">2EXP（左下角裁剪）</Text>
+              </label>
+              <label className="debug-coord-toggle">
+                <Checkbox
+                  checked={enhancementUpperFace}
+                  onCheckedChange={(checked) => {
+                    const on = checked === true;
+                    setEnhancementUpperFace(on);
+                    if (on) setEnhancementTwoExp(false);
+                  }}
+                />
+                <Text size="1">上半脸（满级遮罩）</Text>
               </label>
               <label className="debug-coord-toggle">
                 <Checkbox

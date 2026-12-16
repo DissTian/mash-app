@@ -2,6 +2,30 @@ use super::*;
 use crate::commands::catalog::pick_faces_desc_in;
 use crate::servant_enhancement::runner as cn_runner;
 
+/// Mirror the server's production runner: the CN queue uses its own list
+/// region and a dedicated lower-left crop for 2EXP cards, while the JP flow
+/// keeps the older region/crop pair. `upper_face` is a CN-only debug attempt
+/// for cards covered by the max-level status overlay; when both flags are set
+/// it takes precedence so the chosen crop is deterministic.
+fn enhancement_debug_region_and_crop(
+    server: Server,
+    two_exp: bool,
+    upper_face: bool,
+) -> (NormRect, NormRect) {
+    if server == Server::Cn {
+        let crop = if upper_face {
+            cn_runner::UPPER_FACE_MATCH_CROP
+        } else if two_exp {
+            cn_runner::TWO_EXP_FACE_MATCH_CROP
+        } else {
+            cn_runner::SERVANT_FACE_MATCH_CROP
+        };
+        (cn_runner::SERVANT_LIST_REGION, crop)
+    } else {
+        (SERVANT_LIST_REGION, SERVANT_FACE_MATCH_CROP)
+    }
+}
+
 #[derive(serde::Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct DebugEnhancementServantMatchResult {
@@ -52,6 +76,7 @@ pub fn debug_find_enhancement_servant(
     servant_id: u32,
     threshold: Option<f64>,
     two_exp: Option<bool>,
+    upper_face: Option<bool>,
     use_live_frame: Option<bool>,
     direct_search_threshold: Option<f64>,
 ) -> Result<DebugEnhancementServantMatchResult, String> {
@@ -64,23 +89,10 @@ pub fn debug_find_enhancement_servant(
 
     let server = current_server(&server_state);
     let two_exp = two_exp.unwrap_or(false);
+    let upper_face = upper_face.unwrap_or(false);
     let use_live_frame = use_live_frame.unwrap_or(false);
 
-    // Mirror the server's production runner: the CN queue uses its own list
-    // region and a dedicated lower-left crop for 2EXP cards, while the JP flow
-    // keeps the older region/crop pair.
-    let (region, template_crop) = if server == Server::Cn {
-        (
-            cn_runner::SERVANT_LIST_REGION,
-            if two_exp {
-                cn_runner::TWO_EXP_FACE_MATCH_CROP
-            } else {
-                cn_runner::SERVANT_FACE_MATCH_CROP
-            },
-        )
-    } else {
-        (SERVANT_LIST_REGION, SERVANT_FACE_MATCH_CROP)
-    };
+    let (region, template_crop) = enhancement_debug_region_and_crop(server, two_exp, upper_face);
 
     let image_path = if use_live_frame {
         None
@@ -132,9 +144,10 @@ pub fn debug_find_enhancement_servant(
             h: SERVANT_FACE_TEMPLATE_SIZE.1,
         });
     eprintln!(
-        "[debug_find_enhancement_servant] servant_id={} two_exp={} live={} region={:?} size={}x{} anchors={} cells={} best={:.3} method={:?}",
+        "[debug_find_enhancement_servant] servant_id={} two_exp={} upper_face={} live={} region={:?} size={}x{} anchors={} cells={} best={:.3} method={:?}",
         servant_id,
         two_exp,
+        upper_face,
         use_live_frame,
         region,
         template_size.w,
@@ -180,4 +193,42 @@ pub fn debug_find_enhancement_servant(
         list_seven_columns,
         list_scale_button_score,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_crop(crop: NormRect, expected: NormRect) {
+        assert_eq!(
+            (crop.x, crop.y, crop.w, crop.h),
+            (expected.x, expected.y, expected.w, expected.h)
+        );
+    }
+
+    #[test]
+    fn upper_face_crop_applies_to_cn_and_overrides_two_exp() {
+        let (region, crop) = enhancement_debug_region_and_crop(Server::Cn, false, true);
+        assert_eq!(
+            (region.x, region.y, region.w, region.h),
+            (
+                cn_runner::SERVANT_LIST_REGION.x,
+                cn_runner::SERVANT_LIST_REGION.y,
+                cn_runner::SERVANT_LIST_REGION.w,
+                cn_runner::SERVANT_LIST_REGION.h,
+            )
+        );
+        assert_crop(crop, cn_runner::UPPER_FACE_MATCH_CROP);
+        assert!(crop.y < cn_runner::TWO_EXP_FACE_MATCH_CROP.y);
+        assert!(crop.y < cn_runner::SERVANT_FACE_MATCH_CROP.y);
+
+        let (_, both) = enhancement_debug_region_and_crop(Server::Cn, true, true);
+        assert_crop(both, cn_runner::UPPER_FACE_MATCH_CROP);
+
+        let (_, two_exp) = enhancement_debug_region_and_crop(Server::Cn, true, false);
+        assert_crop(two_exp, cn_runner::TWO_EXP_FACE_MATCH_CROP);
+
+        let (_, jp) = enhancement_debug_region_and_crop(Server::Jp, false, true);
+        assert_crop(jp, SERVANT_FACE_MATCH_CROP);
+    }
 }

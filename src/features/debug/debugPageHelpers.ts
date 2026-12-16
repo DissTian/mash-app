@@ -55,6 +55,7 @@ export interface DebugPagePrefs {
   enhancementServantId?: number | null;
   enhancementServantThreshold?: string;
   enhancementTwoExp?: boolean;
+  enhancementUpperFace?: boolean;
   enhancementUseLiveFrame?: boolean;
   showDigitRecognitionRegions?: boolean;
   visibleCoordGroups?: string[];
