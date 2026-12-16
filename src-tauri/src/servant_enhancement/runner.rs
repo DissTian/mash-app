@@ -309,11 +309,30 @@ const FILTER_OPEN: Point = Point::new(0.772, 0.148);
 const FILTER_RESET: Point = Point::new(0.175, 0.887);
 const FILTER_APPLY: Point = Point::new(0.824, 0.887);
 const FILTER_CANCEL: Point = Point::new(0.640, 0.887);
-// The dialog content can be left scrolled from a previous session. Clicking
-// the top of the scrollbar track (marked by the user on a CN capture) jumps
-// the list straight back to the top, so the fixed button coordinates below
-// stay aligned before the reset/filter taps.
-const FILTER_SCROLL_TOP: Point = Point::new(0.879, 0.148);
+// The dialog content can be left scrolled from a previous session. The
+// scrollbar track is narrow, so a single tap is easy to miss. Tap a small grid
+// at the top of the track; the first tap that lands on the exposed track jumps
+// the list to the top and the rest become harmless taps on the thumb. Rows sit
+// above the thumb's fully-scrolled position (thumb top y≈0.164 on a CN capture)
+// and the columns span both edges of the track to absorb the coordinate error
+// seen in earlier single-point taps.
+const FILTER_SCROLL_TOP_POINTS: [Point; 15] = [
+    Point::new(0.870, 0.142),
+    Point::new(0.876, 0.142),
+    Point::new(0.882, 0.142),
+    Point::new(0.888, 0.142),
+    Point::new(0.894, 0.142),
+    Point::new(0.870, 0.150),
+    Point::new(0.876, 0.150),
+    Point::new(0.882, 0.150),
+    Point::new(0.888, 0.150),
+    Point::new(0.894, 0.150),
+    Point::new(0.870, 0.158),
+    Point::new(0.876, 0.158),
+    Point::new(0.882, 0.158),
+    Point::new(0.888, 0.158),
+    Point::new(0.894, 0.158),
+];
 const FILTER_RARITY_5: Point = Point::new(0.208, 0.340);
 const FILTER_RARITY_4: Point = Point::new(0.354, 0.340);
 const FILTER_RARITY_3: Point = Point::new(0.501, 0.340);
@@ -1161,13 +1180,15 @@ impl ServantEnhancementRunner {
         // fade are swallowed, which previously left the reset (回到初始设定)
         // un-applied and made the class selection toggle the old filter off.
         self.settle(500);
-        // A previous session may have left the dialog scrolled down. Measured
-        // on a scrolled CN capture: the scrollbar track sits at x=0.879 and the
-        // thumb top at y≈0.155, so the click goes on the track just above the
-        // thumb (y=0.148). Clicking higher lands on the dialog frame and does
-        // nothing.
-        self.tap(FILTER_SCROLL_TOP, "筛选列表回顶")?;
-        self.settle(250);
+        // A previous session may have left the dialog scrolled down. Tap a
+        // small region at the top of the scrollbar track repeatedly so at least
+        // one tap lands on the narrow track and jumps the list back to the top
+        // before the fixed row coordinates below are used.
+        for point in FILTER_SCROLL_TOP_POINTS {
+            self.tap(point, "筛选列表回顶")?;
+            thread::sleep(Duration::from_millis(60));
+        }
+        self.settle(300);
         // The dialog remembers the previous selection. Reset to "no filter"
         // (all buttons off) so re-selecting the same rarity/class does not
         // toggle it back off.
@@ -2933,16 +2954,44 @@ impl ServantEnhancementRunner {
     }
 
     fn skip_entry(&mut self, target: &ServantEnhancementTarget, reason: String) {
+        let auto_disabled = self.auto_disable_skipped_entry(&target.entry_id);
         self.update_entry(&target.entry_id, |entry| {
             entry.status = EntryStatus::Skipped;
             entry.message = reason.clone();
+            if auto_disabled {
+                entry.enabled = false;
+            }
         });
         self.set_current_entry("", None);
         self.emit(
             SCREEN_MAIN,
-            &format!("{} 跳过：{reason}", target.name_cn),
+            &format!(
+                "{} 跳过：{}{}",
+                target.name_cn,
+                reason,
+                if auto_disabled { "（已自动禁用）" } else { "" }
+            ),
             LogLevel::Info,
         );
+    }
+
+    fn auto_disable_skipped_entry(&self, entry_id: &str) -> bool {
+        // Debug flow tests promise not to modify queue entries.
+        if self.flow_test {
+            return false;
+        }
+        let store = self
+            .app
+            .global()
+            .state::<Mutex<ServantEnhancementQueueStore>>();
+        let mut guard = store.lock().unwrap();
+        if !guard.auto_disable_skipped_entry(entry_id) {
+            return false;
+        }
+        if let Err(err) = guard.save(self.app.global()) {
+            eprintln!("[servant-enhancement] failed to save auto-disabled entry: {err}");
+        }
+        true
     }
 
     fn remove_from_store(&self, entry_id: &str) {
@@ -2951,7 +3000,7 @@ impl ServantEnhancementRunner {
             .global()
             .state::<Mutex<ServantEnhancementQueueStore>>();
         let mut guard = store.lock().unwrap();
-        guard.entries.retain(|entry| entry.id != entry_id);
+        guard.remove_entry(entry_id);
         if let Err(err) = guard.save(self.app.global()) {
             eprintln!("[servant-enhancement] failed to save queue: {err}");
         }
@@ -3349,4 +3398,3 @@ pub(super) fn parse_bare_level(text: &str) -> Option<(u32, u32)> {
     }
     best
 }
-

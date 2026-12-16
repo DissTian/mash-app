@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import {
+  AlertDialog,
   Badge,
   Box,
   Button,
+  Dialog,
   Flex,
   IconButton,
   Select,
@@ -14,6 +16,7 @@ import {
 } from "@radix-ui/themes";
 import {
   ChevronLeftIcon,
+  ChevronRightIcon,
   DragHandleDots2Icon,
   ExclamationTriangleIcon,
   PlusIcon,
@@ -36,8 +39,19 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { convertFileSrc, invoke, listen } from "../../tauri";
+import { DiamondSwitch } from "../../components/common/DiamondSwitch";
+import { MashSelect } from "../../components/common/MashSelect";
+import { ServantFilterBar } from "../../components/common/ServantFilterBar";
 import { ServantSelectDialog } from "../team/ServantSelectDialog";
 import { moveQueueEntry } from "./queueOrder";
+import {
+  clampQueuePage,
+  filterQueueEntries,
+  paginateQueueEntries,
+  queueClassFilterOptions,
+  queuePageCount,
+  queueRarityFilterOptions,
+} from "./queueView";
 import type { Servant } from "../../types/servant";
 import type { Server } from "../../types/server";
 import { SERVER_LABELS } from "../../types/server";
@@ -48,6 +62,8 @@ import type {
   ServantEnhancementEntryState,
   ServantEnhancementEntryStatus,
   ServantEnhancementQueueEntry,
+  ServantEnhancementQueueState,
+  ServantEnhancementQueueConfigSummary,
   ServantEnhancementStatePayload,
   ServantFaceOption,
 } from "../../types/servantEnhancement";
@@ -315,6 +331,20 @@ export function EnhancementPage({
   const [error, setError] = useState<string | null>(null);
   const [draftLevels, setDraftLevels] = useState<Record<string, string>>({});
   const [faces, setFaces] = useState<Record<string, ServantFaceOption[]>>({});
+  const [configs, setConfigs] = useState<ServantEnhancementQueueConfigSummary[]>([]);
+  const [activeConfigId, setActiveConfigId] = useState("");
+  const [autoDisableOnSkip, setAutoDisableOnSkip] = useState(true);
+  const [autoDisableSaving, setAutoDisableSaving] = useState(false);
+  const [configBusy, setConfigBusy] = useState(false);
+  const [classFilter, setClassFilter] = useState("");
+  const [rarityFilter, setRarityFilter] = useState<number | null>(null);
+  const [page, setPage] = useState(1);
+  const [configDialog, setConfigDialog] = useState<
+    { mode: "create" | "rename"; id?: string; name: string } | null
+  >(null);
+  const [configDialogError, setConfigDialogError] = useState<string | null>(null);
+  const [deleteConfig, setDeleteConfig] =
+    useState<ServantEnhancementQueueConfigSummary | null>(null);
   const logEndRef = useRef<HTMLDivElement>(null);
   const fetchingFaces = useRef(new Set<string>());
 
@@ -325,19 +355,26 @@ export function EnhancementPage({
     [],
   );
 
+  const applyQueueState = useCallback((next: ServantEnhancementQueueState) => {
+    setConfigs(next.configs ?? []);
+    setActiveConfigId(next.activeConfigId ?? "");
+    setQueue(next.entries ?? []);
+    setAutoDisableOnSkip(next.autoDisableOnSkip ?? true);
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     void (async () => {
       try {
-        const [queueResponse, statusResponse, serverResponse] = await Promise.all([
-          invoke<ServantEnhancementQueueEntry[]>("get_servant_enhancement_queue"),
+        const [queueStateResponse, statusResponse, serverResponse] = await Promise.all([
+          invoke<ServantEnhancementQueueState>("get_servant_enhancement_queue_state"),
           invoke<ServantEnhancementStatePayload>(
             "get_servant_enhancement_automation_status",
           ),
           invoke<Server>("get_server"),
         ]);
         if (cancelled) return;
-        setQueue(queueResponse ?? []);
+        if (queueStateResponse) applyQueueState(queueStateResponse);
         if (serverResponse) setServer(serverResponse);
         if (statusResponse) {
           setStatus(statusResponse.status);
@@ -357,7 +394,7 @@ export function EnhancementPage({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [applyQueueState]);
 
   useEffect(() => {
     if (!running) return;
@@ -372,13 +409,23 @@ export function EnhancementPage({
       const map: Record<string, ServantEnhancementEntryState> = {};
       for (const entry of payload.entries ?? []) map[entry.id] = entry;
       setLive(map);
+      setQueue((prev) => {
+        let changed = false;
+        const next = prev.map((entry) => {
+          const state = map[entry.id];
+          if (!state || state.enabled === entry.enabled) return entry;
+          changed = true;
+          return { ...entry, enabled: state.enabled };
+        });
+        return changed ? next : prev;
+      });
       if (isAutomationTerminal(payload)) {
         setCompleted(
           (payload.entries ?? []).filter((entry) => entry.status === "completed"),
         );
-        invoke<ServantEnhancementQueueEntry[]>("get_servant_enhancement_queue")
+        invoke<ServantEnhancementQueueState>("get_servant_enhancement_queue_state")
           .then((next) => {
-            if (next) setQueue(next);
+            if (next) applyQueueState(next);
           })
           .catch(() => {});
       }
@@ -386,7 +433,7 @@ export function EnhancementPage({
     return () => {
       unlisten.then((fn) => fn());
     };
-  }, [appendLog, running]);
+  }, [appendLog, applyQueueState, running]);
 
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -480,7 +527,7 @@ export function EnhancementPage({
   );
 
   const handleStart = useCallback(() => {
-    if (running || queue.length === 0 || server !== "CN") return;
+    if (running || configBusy || queue.length === 0 || server !== "CN") return;
     setLogs([]);
     setCompleted([]);
     setLive({});
@@ -495,7 +542,15 @@ export function EnhancementPage({
       setRunning(false);
       setStatus("idle");
     });
-  }, [appendLog, onAutomationStart, onLogEntry, queue.length, running, server]);
+  }, [
+    appendLog,
+    configBusy,
+    onAutomationStart,
+    onLogEntry,
+    queue.length,
+    running,
+    server,
+  ]);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
@@ -528,6 +583,176 @@ export function EnhancementPage({
       setError(String(err)),
     );
   }, []);
+
+  const classOptions = useMemo(() => queueClassFilterOptions(queue), [queue]);
+  const rarityOptions = useMemo(() => queueRarityFilterOptions(queue), [queue]);
+  const filteredEntries = useMemo(
+    () => filterQueueEntries(queue, classFilter, rarityFilter),
+    [classFilter, queue, rarityFilter],
+  );
+  const pageCount = queuePageCount(filteredEntries.length);
+  const safePage = clampQueuePage(page, filteredEntries.length);
+  const visibleEntries = useMemo(
+    () => paginateQueueEntries(filteredEntries, safePage),
+    [filteredEntries, safePage],
+  );
+  const hasActiveFilter = classFilter !== "" || rarityFilter !== null;
+
+  useEffect(() => {
+    if (page !== safePage) setPage(safePage);
+  }, [page, safePage]);
+
+  useEffect(() => {
+    if (classFilter && !classOptions.some((option) => option.value === classFilter)) {
+      setClassFilter("");
+      setPage(1);
+    }
+  }, [classFilter, classOptions]);
+
+  const applyConfigState = useCallback(
+    (next: ServantEnhancementQueueState) => {
+      const activeChanged = next.activeConfigId !== activeConfigId;
+      applyQueueState(next);
+      if (activeChanged) {
+        setDraftLevels({});
+        setLive({});
+        setCompleted([]);
+        setClassFilter("");
+        setRarityFilter(null);
+        setPage(1);
+      }
+    },
+    [activeConfigId, applyQueueState],
+  );
+
+  const runConfigAction = useCallback(
+    async (action: () => Promise<ServantEnhancementQueueState>) => {
+      setConfigBusy(true);
+      setError(null);
+      try {
+        applyConfigState(await action());
+        return true;
+      } catch (err) {
+        setError(String(err));
+        return false;
+      } finally {
+        setConfigBusy(false);
+      }
+    },
+    [applyConfigState],
+  );
+
+  const handleSelectConfig = useCallback(
+    (id: string) => {
+      if (id === activeConfigId || configBusy) return;
+      void runConfigAction(() =>
+        invoke<ServantEnhancementQueueState>(
+          "select_servant_enhancement_queue_config",
+          { id },
+        ),
+      );
+    },
+    [activeConfigId, configBusy, runConfigAction],
+  );
+
+  const openCreateConfigDialog = useCallback(() => {
+    setConfigDialogError(null);
+    setConfigDialog({ mode: "create", name: "" });
+  }, []);
+
+  const openRenameConfigDialog = useCallback(() => {
+    const current = configs.find((config) => config.id === activeConfigId);
+    if (!current) return;
+    setConfigDialogError(null);
+    setConfigDialog({ mode: "rename", id: current.id, name: current.name });
+  }, [activeConfigId, configs]);
+
+  const submitConfigDialog = useCallback(async () => {
+    if (!configDialog || configBusy) return;
+    const name = configDialog.name.trim();
+    if (!name) {
+      setConfigDialogError("请输入强化配置名称");
+      return;
+    }
+    setConfigBusy(true);
+    setConfigDialogError(null);
+    try {
+      const next =
+        configDialog.mode === "create"
+          ? await invoke<ServantEnhancementQueueState>(
+              "create_servant_enhancement_queue_config",
+              { name },
+            )
+          : await invoke<ServantEnhancementQueueState>(
+              "rename_servant_enhancement_queue_config",
+              { id: configDialog.id, name },
+            );
+      applyConfigState(next);
+      setConfigDialog(null);
+    } catch (err) {
+      setConfigDialogError(String(err));
+    } finally {
+      setConfigBusy(false);
+    }
+  }, [applyConfigState, configBusy, configDialog]);
+
+  const confirmDeleteConfig = useCallback(() => {
+    if (!deleteConfig || configBusy) return;
+    const id = deleteConfig.id;
+    setDeleteConfig(null);
+    void runConfigAction(() =>
+      invoke<ServantEnhancementQueueState>(
+        "delete_servant_enhancement_queue_config",
+        { id },
+      ),
+    );
+  }, [configBusy, deleteConfig, runConfigAction]);
+
+  const handleAutoDisableChange = useCallback(
+    async (checked: boolean) => {
+      if (autoDisableSaving) return;
+      const previous = autoDisableOnSkip;
+      setAutoDisableSaving(true);
+      setAutoDisableOnSkip(checked);
+      setError(null);
+      try {
+        const saved = await invoke<boolean>(
+          "set_servant_enhancement_auto_disable_on_skip",
+          { enabled: checked },
+        );
+        setAutoDisableOnSkip(Boolean(saved));
+      } catch (err) {
+        setAutoDisableOnSkip(previous);
+        setError(String(err));
+      } finally {
+        setAutoDisableSaving(false);
+      }
+    },
+    [autoDisableOnSkip, autoDisableSaving],
+  );
+
+  const handleBatchEnabled = useCallback(
+    (enabled: boolean) => {
+      const ids = new Set(filteredEntries.map((entry) => entry.id));
+      if (ids.size === 0) return;
+      if (!queue.some((entry) => ids.has(entry.id) && entry.enabled !== enabled)) {
+        return;
+      }
+      const next = queue.map((entry) =>
+        ids.has(entry.id) ? { ...entry, enabled } : entry,
+      );
+      setQueue(next);
+      void persistQueue(next).catch((err) => setError(String(err)));
+    },
+    [filteredEntries, persistQueue, queue],
+  );
+
+  const goToPage = useCallback(
+    (next: number) => {
+      setPage(clampQueuePage(next, filteredEntries.length));
+    },
+    [filteredEntries.length],
+  );
 
   const commitLevel = useCallback(
     (id: string) => {
@@ -567,6 +792,15 @@ export function EnhancementPage({
     [faceOptions],
   );
 
+  const currentConfig =
+    configs.find((config) => config.id === activeConfigId) ?? null;
+  const editable = !running && !configBusy && !loading;
+  const canBatchEnable =
+    editable && filteredEntries.some((entry) => !entry.enabled);
+  const canBatchDisable =
+    editable && filteredEntries.some((entry) => entry.enabled);
+  const filteredEmpty = queue.length > 0 && filteredEntries.length === 0;
+
   return (
     <Flex direction="column" className="battle-page servant-enhancement-page">
       <Flex align="center" gap="3" className="servant-enhancement-header">
@@ -593,20 +827,117 @@ export function EnhancementPage({
         )}
 
         <Box className="servant-enhancement-panel">
-          <Flex align="center" justify="between" gap="3">
+          <Flex align="center" justify="between" gap="3" wrap="wrap">
             <Flex align="center" gap="2">
               <Text size="2" weight="medium">强化队列</Text>
               <Text size="1" color="gray">{queue.length} 位从者</Text>
               {running && <Badge color="blue" variant="soft">运行中，暂不可编辑</Badge>}
             </Flex>
-            <Button
-              size="1"
-              variant="soft"
-              onClick={() => setDialogOpen(true)}
-              disabled={running}
-            >
-              <PlusIcon /> 添加从者
-            </Button>
+            <Flex align="center" gap="2" wrap="wrap">
+              {configs.length > 0 ? (
+                <MashSelect
+                  label="强化配置"
+                  value={activeConfigId}
+                  onValueChange={handleSelectConfig}
+                  disabled={!editable}
+                >
+                  {configs.map((config) => (
+                    <MashSelect.Item key={config.id} value={config.id}>
+                      {config.name}
+                    </MashSelect.Item>
+                  ))}
+                </MashSelect>
+              ) : (
+                <Text size="1" color="gray">
+                  {loading ? "读取配置…" : "暂无配置"}
+                </Text>
+              )}
+              <Button
+                size="1"
+                variant="soft"
+                onClick={openCreateConfigDialog}
+                disabled={!editable}
+              >
+                <PlusIcon /> 新建配置
+              </Button>
+              <Button
+                size="1"
+                variant="soft"
+                color="gray"
+                onClick={openRenameConfigDialog}
+                disabled={!editable || !currentConfig}
+              >
+                重命名
+              </Button>
+              <Button
+                size="1"
+                variant="soft"
+                color="red"
+                onClick={() => setDeleteConfig(currentConfig)}
+                disabled={!editable || configs.length <= 1}
+              >
+                删除
+              </Button>
+              <Button
+                size="1"
+                variant="soft"
+                onClick={() => setDialogOpen(true)}
+                disabled={!editable}
+              >
+                <PlusIcon /> 添加从者
+              </Button>
+            </Flex>
+          </Flex>
+
+          <Box className="servant-enhancement-filters">
+            <ServantFilterBar
+              classOptions={classOptions}
+              classFilter={classFilter}
+              onClassFilterChange={(value) => {
+                setClassFilter(value);
+                setPage(1);
+              }}
+              rarityFilter={rarityFilter}
+              rarityOptions={rarityOptions}
+              onRarityFilterChange={(value) => {
+                setRarityFilter(value);
+                setPage(1);
+              }}
+              disabled={queue.length === 0}
+            />
+          </Box>
+
+          <Flex align="center" justify="between" gap="3" wrap="wrap" mt="3">
+            <Flex align="center" gap="2" wrap="wrap">
+              <Button
+                size="1"
+                variant="soft"
+                title="作用于当前筛选结果"
+                disabled={!canBatchEnable}
+                onClick={() => handleBatchEnabled(true)}
+              >
+                批量启用
+              </Button>
+              <Button
+                size="1"
+                variant="soft"
+                color="gray"
+                title="作用于当前筛选结果"
+                disabled={!canBatchDisable}
+                onClick={() => handleBatchEnabled(false)}
+              >
+                批量禁用
+              </Button>
+            </Flex>
+            <Flex align="center" gap="2">
+              <Text size="1" color="gray">跳过从者后自动禁用</Text>
+              <DiamondSwitch
+                checked={autoDisableOnSkip}
+                disabled={autoDisableSaving || loading}
+                aria-label="跳过从者后自动禁用"
+                onCheckedChange={(checked) => void handleAutoDisableChange(checked)}
+              />
+            </Flex>
           </Flex>
 
           {queue.length === 0 ? (
@@ -615,38 +946,84 @@ export function EnhancementPage({
                 {loading ? "读取队列…" : "尚未添加从者，点击右上角添加。"}
               </Text>
             </Flex>
+          ) : filteredEmpty ? (
+            <Flex align="center" justify="center" py="6">
+              <Text size="2" color="gray">没有符合筛选条件的从者。</Text>
+            </Flex>
           ) : (
-            <DndContext
-              sensors={sensors}
-              collisionDetection={closestCenter}
-              onDragEnd={handleDragEnd}
-            >
-              <SortableContext
-                items={queue.map((entry) => entry.id || entry.variantKey)}
-                strategy={verticalListSortingStrategy}
+            <>
+              <DndContext
+                sensors={sensors}
+                collisionDetection={closestCenter}
+                onDragEnd={handleDragEnd}
               >
-                <Flex direction="column" gap="2" mt="3">
-                  {queue.map((entry) => (
-                    <SortableEnhancementRow
-                      key={entry.id || entry.variantKey}
-                      entry={entry}
-                      state={live[entry.id]}
-                      status={live[entry.id]?.status ?? "pending"}
-                      facePath={faceFor(entry)?.path ?? null}
-                      faceOptions={faceOptions(entry.variantKey)}
-                      editable={!running}
-                      draftLevel={draftLevels[entry.id]}
-                      onDraftLevelChange={(value) =>
-                        setDraftLevels((prev) => ({ ...prev, [entry.id]: value }))
-                      }
-                      onCommitLevel={() => commitLevel(entry.id)}
-                      onUpdate={(patch) => updateEntry(entry.id, patch)}
-                      onRemove={() => handleRemove(entry.id)}
-                    />
-                  ))}
+                <SortableContext
+                  items={visibleEntries.map((entry) => entry.id || entry.variantKey)}
+                  strategy={verticalListSortingStrategy}
+                >
+                  <Flex direction="column" gap="2" mt="3">
+                    {visibleEntries.map((entry) => (
+                      <SortableEnhancementRow
+                        key={entry.id || entry.variantKey}
+                        entry={entry}
+                        state={live[entry.id]}
+                        status={live[entry.id]?.status ?? "pending"}
+                        facePath={faceFor(entry)?.path ?? null}
+                        faceOptions={faceOptions(entry.variantKey)}
+                        editable={editable}
+                        draftLevel={draftLevels[entry.id]}
+                        onDraftLevelChange={(value) =>
+                          setDraftLevels((prev) => ({ ...prev, [entry.id]: value }))
+                        }
+                        onCommitLevel={() => commitLevel(entry.id)}
+                        onUpdate={(patch) => updateEntry(entry.id, patch)}
+                        onRemove={() => handleRemove(entry.id)}
+                      />
+                    ))}
+                  </Flex>
+                </SortableContext>
+              </DndContext>
+              {(hasActiveFilter || pageCount > 1) && (
+                <Flex
+                  align="center"
+                  justify={hasActiveFilter ? "between" : "end"}
+                  gap="3"
+                  mt="3"
+                  className="servant-enhancement-pagination"
+                >
+                  {hasActiveFilter && (
+                    <Text size="1" color="gray">
+                      筛选后 {filteredEntries.length} / {queue.length} 位从者
+                    </Text>
+                  )}
+                  {pageCount > 1 && (
+                    <Flex align="center" gap="2">
+                      <Button
+                        size="1"
+                        variant="soft"
+                        color="gray"
+                        disabled={safePage <= 1}
+                        onClick={() => goToPage(safePage - 1)}
+                      >
+                        <ChevronLeftIcon width={14} height={14} /> 上一页
+                      </Button>
+                      <Text size="1" color="gray">
+                        第 {safePage} / {pageCount} 页
+                      </Text>
+                      <Button
+                        size="1"
+                        variant="soft"
+                        color="gray"
+                        disabled={safePage >= pageCount}
+                        onClick={() => goToPage(safePage + 1)}
+                      >
+                        下一页 <ChevronRightIcon width={14} height={14} />
+                      </Button>
+                    </Flex>
+                  )}
                 </Flex>
-              </SortableContext>
-            </DndContext>
+              )}
+            </>
           )}
         </Box>
 
@@ -667,7 +1044,7 @@ export function EnhancementPage({
 
         <Flex gap="3" className="servant-enhancement-controls">
           <Button
-            disabled={running || queue.length === 0 || server !== "CN"}
+            disabled={running || configBusy || queue.length === 0 || server !== "CN"}
             onClick={handleStart}
           >
             开始
@@ -710,6 +1087,83 @@ export function EnhancementPage({
         selectedVariantKeys={queue.map((entry) => entry.variantKey)}
         onConfirm={handleConfirmServants}
       />
+
+      <Dialog.Root
+        open={configDialog != null}
+        onOpenChange={(open) => {
+          if (!open && !configBusy) setConfigDialog(null);
+        }}
+      >
+        <Dialog.Content maxWidth="420px">
+          <Dialog.Title>
+            {configDialog?.mode === "rename" ? "重命名强化配置" : "新建强化配置"}
+          </Dialog.Title>
+          <Dialog.Description size="2" color="gray">
+            {configDialog?.mode === "rename"
+              ? "修改强化配置名称，不会影响队列内容。"
+              : "新配置使用独立的强化队列，可在不同账号间切换使用。"}
+          </Dialog.Description>
+          <TextField.Root
+            aria-label="强化配置名称"
+            placeholder="例如：日服小号"
+            value={configDialog?.name ?? ""}
+            disabled={configBusy}
+            onChange={(event) => {
+              if (!configDialog) return;
+              setConfigDialog({ ...configDialog, name: event.target.value });
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") void submitConfigDialog();
+            }}
+          />
+          {configDialogError && (
+            <Text size="1" color="red" role="alert">
+              {configDialogError}
+            </Text>
+          )}
+          <Flex justify="end" gap="2" mt="4">
+            <Dialog.Close>
+              <Button variant="soft" color="gray" disabled={configBusy}>
+                取消
+              </Button>
+            </Dialog.Close>
+            <Button
+              onClick={() => void submitConfigDialog()}
+              disabled={configBusy || !configDialog?.name.trim()}
+            >
+              {configDialog?.mode === "rename" ? "保存" : "创建"}
+            </Button>
+          </Flex>
+        </Dialog.Content>
+      </Dialog.Root>
+
+      <AlertDialog.Root
+        open={deleteConfig != null}
+        onOpenChange={(open) => {
+          if (!open && !configBusy) setDeleteConfig(null);
+        }}
+      >
+        <AlertDialog.Content maxWidth="440px">
+          <AlertDialog.Title>
+            删除强化配置「{deleteConfig?.name ?? ""}」？
+          </AlertDialog.Title>
+          <AlertDialog.Description size="2" color="gray">
+            该配置中的强化队列会一并删除，且无法恢复。
+          </AlertDialog.Description>
+          <Flex justify="end" gap="2" mt="4">
+            <AlertDialog.Cancel>
+              <Button variant="soft" color="gray" disabled={configBusy}>
+                取消
+              </Button>
+            </AlertDialog.Cancel>
+            <AlertDialog.Action>
+              <Button color="red" disabled={configBusy} onClick={confirmDeleteConfig}>
+                删除
+              </Button>
+            </AlertDialog.Action>
+          </Flex>
+        </AlertDialog.Content>
+      </AlertDialog.Root>
     </Flex>
   );
 }

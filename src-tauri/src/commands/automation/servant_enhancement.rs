@@ -6,8 +6,9 @@ use crate::servant_enhancement::{
     natural_max_for_rarity, normalize_level, servant_enhancement_lifecycle_transition, EntryStatus,
     ServantEnhancementAutomationEvent, ServantEnhancementEntry, ServantEnhancementEntryInput,
     ServantEnhancementEntryState, ServantEnhancementFlowStage, ServantEnhancementLifecycleEvent,
-    ServantEnhancementQueueStore, ServantEnhancementRunner, ServantEnhancementRunnerHandle,
-    ServantEnhancementRunnerState, ServantEnhancementStatePayload, EVENT_NAME,
+    ServantEnhancementQueueState, ServantEnhancementQueueStore, ServantEnhancementRunner,
+    ServantEnhancementRunnerHandle, ServantEnhancementRunnerState,
+    ServantEnhancementStatePayload, EVENT_NAME,
 };
 use std::collections::HashSet;
 
@@ -92,11 +93,30 @@ fn stop_start(
     );
 }
 
+fn sync_handle_entries(
+    handle_state: &tauri::State<'_, Mutex<ServantEnhancementRunnerHandle>>,
+    entries: &[ServantEnhancementEntry],
+) {
+    let handle = handle_state.lock().unwrap();
+    *handle.entries.lock().unwrap() = entries
+        .iter()
+        .map(ServantEnhancementEntryState::from_entry)
+        .collect();
+    *handle.current_entry_id.lock().unwrap() = None;
+}
+
 #[tauri::command]
 pub(crate) fn get_servant_enhancement_queue(
     store: tauri::State<'_, Mutex<ServantEnhancementQueueStore>>,
 ) -> Vec<ServantEnhancementEntry> {
-    store.lock().unwrap().entries.clone()
+    store.lock().unwrap().entries().to_vec()
+}
+
+#[tauri::command]
+pub(crate) fn get_servant_enhancement_queue_state(
+    store: tauri::State<'_, Mutex<ServantEnhancementQueueStore>>,
+) -> ServantEnhancementQueueState {
+    store.lock().unwrap().state()
 }
 
 #[tauri::command]
@@ -138,21 +158,85 @@ pub(crate) fn save_servant_enhancement_queue(
 
     {
         let mut guard = store.lock().unwrap();
-        guard.entries = next_entries.clone();
+        *guard.entries_mut() = next_entries.clone();
         guard.save(&app)?;
     }
 
-    {
-        let handle = handle_state.lock().unwrap();
-        let mut entries = handle.entries.lock().unwrap();
-        *entries = next_entries
-            .iter()
-            .map(ServantEnhancementEntryState::from_entry)
-            .collect();
-        *handle.current_entry_id.lock().unwrap() = None;
-    }
+    sync_handle_entries(&handle_state, &next_entries);
 
     Ok(next_entries)
+}
+
+#[tauri::command]
+pub(crate) fn create_servant_enhancement_queue_config(
+    app: crate::ProfileApp,
+    name: String,
+    store: tauri::State<'_, Mutex<ServantEnhancementQueueStore>>,
+    handle_state: tauri::State<'_, Mutex<ServantEnhancementRunnerHandle>>,
+) -> Result<ServantEnhancementQueueState, String> {
+    let mut guard = store.lock().unwrap();
+    guard.create_config(name)?;
+    guard.save(&app)?;
+    let state = guard.state();
+    sync_handle_entries(&handle_state, &state.entries);
+    Ok(state)
+}
+
+#[tauri::command]
+pub(crate) fn rename_servant_enhancement_queue_config(
+    app: crate::ProfileApp,
+    id: String,
+    name: String,
+    store: tauri::State<'_, Mutex<ServantEnhancementQueueStore>>,
+) -> Result<ServantEnhancementQueueState, String> {
+    let mut guard = store.lock().unwrap();
+    guard.rename_config(&id, name)?;
+    guard.save(&app)?;
+    Ok(guard.state())
+}
+
+#[tauri::command]
+pub(crate) fn delete_servant_enhancement_queue_config(
+    app: crate::ProfileApp,
+    id: String,
+    store: tauri::State<'_, Mutex<ServantEnhancementQueueStore>>,
+    handle_state: tauri::State<'_, Mutex<ServantEnhancementRunnerHandle>>,
+) -> Result<ServantEnhancementQueueState, String> {
+    let mut guard = store.lock().unwrap();
+    guard.delete_config(&id)?;
+    guard.save(&app)?;
+    let state = guard.state();
+    sync_handle_entries(&handle_state, &state.entries);
+    Ok(state)
+}
+
+#[tauri::command]
+pub(crate) fn select_servant_enhancement_queue_config(
+    app: crate::ProfileApp,
+    id: String,
+    store: tauri::State<'_, Mutex<ServantEnhancementQueueStore>>,
+    handle_state: tauri::State<'_, Mutex<ServantEnhancementRunnerHandle>>,
+) -> Result<ServantEnhancementQueueState, String> {
+    let mut guard = store.lock().unwrap();
+    guard.select_config(&id)?;
+    guard.save(&app)?;
+    let state = guard.state();
+    sync_handle_entries(&handle_state, &state.entries);
+    Ok(state)
+}
+
+#[tauri::command]
+pub(crate) fn set_servant_enhancement_auto_disable_on_skip(
+    app: crate::ProfileApp,
+    enabled: bool,
+    store: tauri::State<'_, Mutex<ServantEnhancementQueueStore>>,
+) -> Result<bool, String> {
+    let mut guard = store.lock().unwrap();
+    if guard.auto_disable_on_skip() != enabled {
+        guard.set_auto_disable_on_skip(enabled);
+        guard.save(&app)?;
+    }
+    Ok(guard.auto_disable_on_skip())
 }
 
 #[tauri::command]
@@ -171,7 +255,7 @@ pub(crate) fn start_servant_enhancement_automation(
         return Err("当前仅支持国服从者强化自动化".into());
     }
 
-    let entries = store.lock().unwrap().entries.clone();
+    let entries = store.lock().unwrap().entries().to_vec();
     if entries.is_empty() {
         return Err("从者强化队列为空".into());
     }

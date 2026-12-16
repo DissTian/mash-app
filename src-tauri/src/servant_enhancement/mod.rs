@@ -14,6 +14,7 @@ mod tests;
 
 use crate::runner::LogLevel;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -21,6 +22,8 @@ use std::sync::{Arc, Mutex};
 use tauri::Manager;
 
 pub(crate) const EVENT_NAME: &str = "servant-enhancement-automation-status";
+const QUEUE_FILE_SCHEMA_VERSION: u32 = 1;
+const DEFAULT_CONFIG_NAME: &str = "默认配置";
 
 /// One persisted queue entry. Fields are authoritative copies of catalog data
 /// so the UI can render a saved queue without re-reading the catalog.
@@ -255,26 +258,133 @@ impl ServantEnhancementRunnerHandle {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct ServantEnhancementQueueStore {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServantEnhancementQueueConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
     pub entries: Vec<ServantEnhancementEntry>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServantEnhancementQueueConfigSummary {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServantEnhancementQueueState {
+    pub configs: Vec<ServantEnhancementQueueConfigSummary>,
+    pub active_config_id: String,
+    pub entries: Vec<ServantEnhancementEntry>,
+    pub auto_disable_on_skip: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ServantEnhancementQueueFile {
+    #[serde(default)]
+    schema_version: u32,
+    #[serde(default)]
+    active_config_id: Option<String>,
+    #[serde(default = "default_true")]
+    auto_disable_on_skip: bool,
+    #[serde(default)]
+    configs: Vec<ServantEnhancementQueueConfig>,
+}
+
+#[derive(Debug)]
+pub struct ServantEnhancementQueueStore {
+    configs: Vec<ServantEnhancementQueueConfig>,
+    active_config_id: String,
+    auto_disable_on_skip: bool,
+}
+
+impl Default for ServantEnhancementQueueStore {
+    fn default() -> Self {
+        Self::with_default_config(true)
+    }
+}
+
 impl ServantEnhancementQueueStore {
+    fn with_default_config(auto_disable_on_skip: bool) -> Self {
+        let id = uuid::Uuid::new_v4().to_string();
+        Self {
+            configs: vec![ServantEnhancementQueueConfig {
+                id: id.clone(),
+                name: DEFAULT_CONFIG_NAME.into(),
+                entries: Vec::new(),
+            }],
+            active_config_id: id,
+            auto_disable_on_skip,
+        }
+    }
+
     pub fn load(app: &tauri::AppHandle) -> Self {
         let path = crate::paths::servant_enhancement_queue_path(app);
         let Ok(raw) = fs::read_to_string(&path) else {
             return Self::default();
         };
-        match serde_json::from_str::<Vec<ServantEnhancementEntry>>(&raw) {
-            Ok(entries) => Self { entries },
-            Err(err) => {
-                eprintln!(
-                    "[servant-enhancement] failed to parse {}: {err}",
-                    path.display()
-                );
-                Self::default()
+        Self::from_json(&raw).unwrap_or_else(|err| {
+            eprintln!(
+                "[servant-enhancement] failed to parse {}: {err}",
+                path.display()
+            );
+            Self::default()
+        })
+    }
+
+    fn from_json(raw: &str) -> Result<Self, String> {
+        if let Ok(entries) = serde_json::from_str::<Vec<ServantEnhancementEntry>>(raw) {
+            let mut store = Self::with_default_config(true);
+            *store.entries_mut() = entries;
+            return Ok(store);
+        }
+        let file: ServantEnhancementQueueFile =
+            serde_json::from_str(raw).map_err(|err| format!("强化队列格式错误: {err}"))?;
+        Ok(Self::from_file(file))
+    }
+
+    fn from_file(file: ServantEnhancementQueueFile) -> Self {
+        let mut configs = file.configs;
+        let mut seen_ids = HashSet::new();
+        for config in &mut configs {
+            if config.id.trim().is_empty() {
+                config.id = uuid::Uuid::new_v4().to_string();
             }
+            while !seen_ids.insert(config.id.clone()) {
+                config.id = uuid::Uuid::new_v4().to_string();
+            }
+            let name = config.name.trim();
+            config.name = if name.is_empty() {
+                DEFAULT_CONFIG_NAME.into()
+            } else {
+                name.to_string()
+            };
+        }
+        if configs.is_empty() {
+            return Self::with_default_config(file.auto_disable_on_skip);
+        }
+        let active_config_id = file
+            .active_config_id
+            .filter(|id| configs.iter().any(|config| &config.id == id))
+            .unwrap_or_else(|| configs[0].id.clone());
+        Self {
+            configs,
+            active_config_id,
+            auto_disable_on_skip: file.auto_disable_on_skip,
+        }
+    }
+
+    fn to_file(&self) -> ServantEnhancementQueueFile {
+        ServantEnhancementQueueFile {
+            schema_version: QUEUE_FILE_SCHEMA_VERSION,
+            active_config_id: Some(self.active_config_id.clone()),
+            auto_disable_on_skip: self.auto_disable_on_skip,
+            configs: self.configs.clone(),
         }
     }
 
@@ -283,9 +393,7 @@ impl ServantEnhancementQueueStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("创建队列目录失败: {e}"))?;
         }
-        let json = serde_json::to_string_pretty(&self.entries)
-            .map_err(|e| format!("序列化强化队列失败: {e}"))?;
-        fs::write(&path, json).map_err(|e| format!("写入强化队列失败: {e}"))
+        crate::storage::write_json_atomic(&path, &self.to_file(), "强化队列")
     }
 
     /// Persist the queue through the managed state.
@@ -294,6 +402,141 @@ impl ServantEnhancementQueueStore {
         let guard = state.lock().unwrap();
         guard.save(app)
     }
+
+    pub(crate) fn state(&self) -> ServantEnhancementQueueState {
+        ServantEnhancementQueueState {
+            configs: self
+                .configs
+                .iter()
+                .map(|config| ServantEnhancementQueueConfigSummary {
+                    id: config.id.clone(),
+                    name: config.name.clone(),
+                })
+                .collect(),
+            active_config_id: self.active_config_id.clone(),
+            entries: self.entries().to_vec(),
+            auto_disable_on_skip: self.auto_disable_on_skip,
+        }
+    }
+
+    pub(crate) fn entries(&self) -> &[ServantEnhancementEntry] {
+        &self.active_config().entries
+    }
+
+    pub(crate) fn entries_mut(&mut self) -> &mut Vec<ServantEnhancementEntry> {
+        &mut self.active_config_mut().entries
+    }
+
+    pub(crate) fn auto_disable_on_skip(&self) -> bool {
+        self.auto_disable_on_skip
+    }
+
+    pub(crate) fn set_auto_disable_on_skip(&mut self, enabled: bool) {
+        self.auto_disable_on_skip = enabled;
+    }
+
+    pub(crate) fn create_config(&mut self, name: String) -> Result<(), String> {
+        let name = normalized_config_name(name)?;
+        if self.configs.iter().any(|config| config.name == name) {
+            return Err("已存在同名强化配置".into());
+        }
+        let config = ServantEnhancementQueueConfig {
+            id: uuid::Uuid::new_v4().to_string(),
+            name,
+            entries: Vec::new(),
+        };
+        self.active_config_id = config.id.clone();
+        self.configs.push(config);
+        Ok(())
+    }
+
+    pub(crate) fn rename_config(&mut self, id: &str, name: String) -> Result<(), String> {
+        let name = normalized_config_name(name)?;
+        if self
+            .configs
+            .iter()
+            .any(|config| config.id != id && config.name == name)
+        {
+            return Err("已存在同名强化配置".into());
+        }
+        let config = self
+            .configs
+            .iter_mut()
+            .find(|config| config.id == id)
+            .ok_or_else(|| "找不到该强化配置".to_string())?;
+        config.name = name;
+        Ok(())
+    }
+
+    pub(crate) fn select_config(&mut self, id: &str) -> Result<(), String> {
+        if !self.configs.iter().any(|config| config.id == id) {
+            return Err("找不到该强化配置".into());
+        }
+        self.active_config_id = id.to_string();
+        Ok(())
+    }
+
+    pub(crate) fn delete_config(&mut self, id: &str) -> Result<(), String> {
+        if self.configs.len() <= 1 {
+            return Err("至少保留一个强化配置".into());
+        }
+        let Some(index) = self.configs.iter().position(|config| config.id == id) else {
+            return Err("找不到该强化配置".into());
+        };
+        let was_active = self.active_config_id == id;
+        self.configs.remove(index);
+        if was_active {
+            let next_index = index.min(self.configs.len() - 1);
+            self.active_config_id = self.configs[next_index].id.clone();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn auto_disable_skipped_entry(&mut self, entry_id: &str) -> bool {
+        if !self.auto_disable_on_skip {
+            return false;
+        }
+        for config in &mut self.configs {
+            if let Some(entry) = config.entries.iter_mut().find(|entry| entry.id == entry_id) {
+                if !entry.enabled {
+                    return false;
+                }
+                entry.enabled = false;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn remove_entry(&mut self, entry_id: &str) {
+        for config in &mut self.configs {
+            config.entries.retain(|entry| entry.id != entry_id);
+        }
+    }
+
+    fn active_config(&self) -> &ServantEnhancementQueueConfig {
+        self.configs
+            .iter()
+            .find(|config| config.id == self.active_config_id)
+            .unwrap_or(&self.configs[0])
+    }
+
+    fn active_config_mut(&mut self) -> &mut ServantEnhancementQueueConfig {
+        let index = self
+            .configs
+            .iter()
+            .position(|config| config.id == self.active_config_id)
+            .unwrap_or(0);
+        &mut self.configs[index]
+    }
+}
+
+fn normalized_config_name(name: String) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("请输入强化配置名称".into());
+    }
+    Ok(name.to_string())
 }
 
 pub(crate) fn natural_max_for_rarity(rarity: u32) -> u32 {

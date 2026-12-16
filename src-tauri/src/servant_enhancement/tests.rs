@@ -491,6 +491,131 @@ fn entry_state_starts_pending_and_copies_settings() {
     assert!(state.message.is_empty());
 }
 
+fn queue_entry(id: &str, enabled: bool) -> ServantEnhancementEntry {
+    ServantEnhancementEntry {
+        id: id.into(),
+        servant_id: 100100,
+        variant_key: "100100:1".into(),
+        name_cn: "阿尔托莉雅·Caster".into(),
+        class_name: "caster".into(),
+        rarity: 5,
+        target_level: 90,
+        two_exp: false,
+        face_key: None,
+        enabled,
+    }
+}
+
+#[test]
+fn queue_file_migrates_legacy_entries_into_a_default_config() {
+    let entry = queue_entry("entry-1", true);
+    let raw = serde_json::to_string(&vec![entry.clone()]).unwrap();
+    let store = ServantEnhancementQueueStore::from_json(&raw).unwrap();
+
+    assert!(store.auto_disable_on_skip());
+    let state = store.state();
+    assert_eq!(state.configs.len(), 1);
+    assert_eq!(state.configs[0].name, "默认配置");
+    assert_eq!(state.active_config_id, state.configs[0].id);
+    assert_eq!(store.entries().len(), 1);
+    assert_eq!(store.entries()[0], entry);
+}
+
+#[test]
+fn queue_configs_keep_independent_entries() {
+    let mut store = ServantEnhancementQueueStore::default();
+    let first_id = store.state().active_config_id;
+    store.entries_mut().push(queue_entry("entry-1", true));
+
+    store.create_config("  日服小号 ".into()).unwrap();
+    let second_id = store.state().active_config_id;
+    assert_ne!(first_id, second_id);
+    assert_eq!(store.state().configs.len(), 2);
+    assert_eq!(store.state().configs[1].name, "日服小号");
+    assert!(store.entries().is_empty());
+    store.entries_mut().push(queue_entry("entry-2", true));
+
+    store.select_config(&first_id).unwrap();
+    assert_eq!(store.entries()[0].id, "entry-1");
+    store.rename_config(&second_id, "账号B".into()).unwrap();
+    assert_eq!(store.state().configs[1].name, "账号B");
+    assert!(store.create_config("账号B".into()).is_err());
+    assert!(store.rename_config(&second_id, "默认配置".into()).is_err());
+    assert!(store.create_config("   ".into()).is_err());
+    assert!(store.select_config("missing").is_err());
+    assert!(store.rename_config("missing", "X".into()).is_err());
+
+    store.delete_config(&second_id).unwrap();
+    assert_eq!(store.state().configs.len(), 1);
+    assert_eq!(store.state().active_config_id, first_id);
+    assert!(store.delete_config(&first_id).is_err());
+
+    store.create_config("账号C".into()).unwrap();
+    let third_id = store.state().active_config_id;
+    store.delete_config(&third_id).unwrap();
+    assert_eq!(store.state().active_config_id, first_id);
+}
+
+#[test]
+fn skipped_entries_are_disabled_only_when_the_setting_is_on() {
+    let mut store = ServantEnhancementQueueStore::default();
+    store.entries_mut().push(queue_entry("entry-1", true));
+
+    store.set_auto_disable_on_skip(false);
+    assert!(!store.auto_disable_skipped_entry("entry-1"));
+    assert!(store.entries()[0].enabled);
+
+    store.set_auto_disable_on_skip(true);
+    assert!(store.auto_disable_skipped_entry("entry-1"));
+    assert!(!store.entries()[0].enabled);
+    // Already disabled and unknown entries are left alone.
+    assert!(!store.auto_disable_skipped_entry("entry-1"));
+    assert!(!store.auto_disable_skipped_entry("missing"));
+}
+
+#[test]
+fn queue_file_round_trips_configs_and_camel_case_state() {
+    let mut store = ServantEnhancementQueueStore::default();
+    let first_id = store.state().active_config_id;
+    store.entries_mut().push(queue_entry("entry-1", true));
+    store.create_config("账号B".into()).unwrap();
+    store.select_config(&first_id).unwrap();
+    store.set_auto_disable_on_skip(false);
+
+    let json = serde_json::to_string(&store.to_file()).unwrap();
+    let restored = ServantEnhancementQueueStore::from_json(&json).unwrap();
+    assert_eq!(
+        restored.state().active_config_id,
+        store.state().active_config_id
+    );
+    assert_eq!(restored.entries(), store.entries());
+    assert_eq!(restored.state().configs.len(), 2);
+    assert!(!restored.auto_disable_on_skip());
+
+    let value = serde_json::to_value(store.state()).unwrap();
+    assert_eq!(value["configs"][0]["name"], "默认配置");
+    assert_eq!(
+        value["activeConfigId"],
+        store.state().active_config_id.as_str()
+    );
+    assert_eq!(value["autoDisableOnSkip"], false);
+    assert!(value["entries"].is_array());
+}
+
+#[test]
+fn queue_file_defaults_to_auto_disable_on_skip() {
+    let raw = r#"{"configs":[{"id":"config-1","name":"A","entries":[]}]}"#;
+    let store = ServantEnhancementQueueStore::from_json(raw).unwrap();
+
+    assert!(store.auto_disable_on_skip());
+    assert_eq!(store.state().active_config_id, "config-1");
+
+    let raw = r#"{"configs":[]}"#;
+    let store = ServantEnhancementQueueStore::from_json(raw).unwrap();
+    assert_eq!(store.state().configs.len(), 1);
+    assert!(store.auto_disable_on_skip());
+}
+
 #[test]
 fn cn_screens_are_classified_from_ocr_text() {
     assert_eq!(classify_screen("推荐素材选择 将自动选择符合条件的所持从者（经验值）"), Screen::Recommend);

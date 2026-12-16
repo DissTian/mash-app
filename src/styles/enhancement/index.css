@@ -24,6 +24,12 @@
   background: var(--gray-1);
 }
 
+.servant-enhancement-filters {
+  container-type: inline-size;
+  margin-top: var(--mash-space-12);
+  min-width: 0;
+}
+
 .servant-enhancement-row {
   display: grid;
   grid-template-columns: 24px 48px minmax(0, 1fr) 96px 58px 58px 132px 32px;

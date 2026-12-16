@@ -51,6 +51,18 @@ export interface ServantEnhancementStatePayload {
   currentEntryId: string | null;
 }
 
+export interface ServantEnhancementQueueConfigSummary {
+  id: string;
+  name: string;
+}
+
+export interface ServantEnhancementQueueState {
+  configs: ServantEnhancementQueueConfigSummary[];
+  activeConfigId: string;
+  entries: ServantEnhancementQueueEntry[];
+  autoDisableOnSkip: boolean;
+}
+
 export interface ServantFaceOption {
   key: string;
   path: string;

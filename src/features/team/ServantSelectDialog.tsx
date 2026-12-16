@@ -1,5 +1,6 @@
 import { usePickerScroll, usePickerViewport } from "./usePickerViewport";
 import { Dialog, PickerHeader } from "../../components/common/MashDialog";
+import { ServantFilterBar } from "../../components/common/ServantFilterBar";
 import { useState, useMemo, useRef, useCallback, useEffect } from "react";
 import {
   Flex,
@@ -37,7 +38,6 @@ interface ServantSelectDialogProps {
   onPortraitSaved?: () => void;
 }
 
-const RARITY_FILTER_OPTIONS = [null, 5, 4, 3, 2, 1] as const;
 const GRID_SIZES = {
   small: { label: "小", faceSize: 48, nextLabel: "中" },
   medium: { label: "中", faceSize: 64, nextLabel: "大" },
@@ -432,70 +432,21 @@ export function ServantSelectDialog({
 
         {pickerSettingsError && <Text size="1" color="red" role="alert">{pickerSettingsError}</Text>}
 
-        <Flex gap="2" className="servant-filter-row">
-          <div
-            className="servant-class-filter-grid"
-            role="group"
-            aria-label="职阶筛选"
-          >
-            {classOptions.map((option) => {
-              const selected = classFilter === option.value;
-              return (
-                <button
-                  key={option.value || "all"}
-                  type="button"
-                  className="servant-class-filter-button"
-                  aria-label={option.label}
-                  aria-pressed={selected}
-                  title={option.label}
-                  onClick={() => {
-                    setClassFilter(option.value);
-                    setActiveIndex(0);
-                    resetScroll();
-                  }}
-                >
-                  <img
-                    className="servant-class-filter-icon silver"
-                    src={option.icon}
-                    alt=""
-                  />
-                  <img
-                    className="servant-class-filter-icon gold"
-                    src={option.selectedIcon}
-                    alt=""
-                  />
-                </button>
-              );
-            })}
-          </div>
-          <div
-            className="servant-rarity-filter-grid"
-            role="group"
-            aria-label="稀有度筛选"
-          >
-            {RARITY_FILTER_OPTIONS.map((rarity) => {
-              const selected = rarityFilter === rarity;
-              const label = rarity === null ? "全部稀有度" : `★${rarity}`;
-              return (
-                <button
-                  key={rarity ?? "all"}
-                  type="button"
-                  className={`servant-rarity-filter-button${selected ? " selected" : ""}`}
-                  aria-label={label}
-                  aria-pressed={selected}
-                  title={label}
-                  onClick={() => {
-                    setRarityFilter(rarity);
-                    setActiveIndex(0);
-                    resetScroll();
-                  }}
-                >
-                  {rarity === null ? "全部" : `★${rarity}`}
-                </button>
-              );
-            })}
-          </div>
-        </Flex>
+        <ServantFilterBar
+          classOptions={classOptions}
+          classFilter={classFilter}
+          onClassFilterChange={(value) => {
+            setClassFilter(value);
+            setActiveIndex(0);
+            resetScroll();
+          }}
+          rarityFilter={rarityFilter}
+          onRarityFilterChange={(rarity) => {
+            setRarityFilter(rarity);
+            setActiveIndex(0);
+            resetScroll();
+          }}
+        />
 
         <div
           className="servant-list-scroll"
