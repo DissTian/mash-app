@@ -2,7 +2,7 @@
 //!
 //! The [`TouchBackend`] trait is the abstraction the `Runner` calls
 //! through, so the gesture-emitting code stays decoupled from the
-//! specific transport (`scrcpy`, with `adb-input` as an initialization fallback). New backends can
+//! transport. Native sessions require their own control channel. New backends can
 //! be added by implementing the trait and wiring them into [`build`]
 //! without touching the runner.
 //!
@@ -16,13 +16,40 @@ use crate::adb::Adb;
 const TOUCH_JITTER_PX: i32 = 6;
 
 pub mod adb_input;
-mod scrcpy;
+mod gesture;
 
 /// Delivery model, independent of the backend's display name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TouchTiming {
     CommandBased,
     Streamed,
+}
+
+/// A single contact. Each MOVE waits relative to the previous event, so a
+/// repeated point can hold an edge while the game scrolls underneath it.
+pub struct DragPath {
+    pub start: (u32, u32),
+    pub moves: Vec<DragMove>,
+    pub release_after_ms: u32,
+}
+
+pub struct DragMove {
+    pub point: (u32, u32),
+    pub after_ms: u32,
+}
+
+impl DragPath {
+    pub fn new(start: (u32, u32), release_after_ms: u32) -> Self {
+        Self {
+            start,
+            moves: Vec::new(),
+            release_after_ms,
+        }
+    }
+
+    pub fn push(&mut self, point: (u32, u32), after_ms: u32) {
+        self.moves.push(DragMove { point, after_ms });
+    }
 }
 
 /// Unified touch-injection contract. See module docs for the
@@ -59,6 +86,9 @@ pub trait TouchBackend: Send {
         settle_ms: u32,
     ) -> Result<(), String>;
 
+    /// Hold, move and change direction without lifting between segments.
+    fn drag_path(&mut self, path: DragPath) -> Result<(), String>;
+
     /// Stable human-readable identifier for logging. Surfaces in the
     /// status-bar debug log alongside scroll diagnostics so an operator
     /// can tell which backend produced which gesture.
@@ -87,7 +117,7 @@ pub fn build(
 ) -> Box<dyn TouchBackend> {
     let backend = match sidecar.scrcpy_control(adb) {
         Some(control) => {
-            let inner = Box::new(scrcpy::ScrcpyTouchBackend::new(control, screen_size));
+            let inner = Box::new(gesture::StreamTouchBackend::new(control, screen_size));
             Box::new(HumanizedTouch::new(inner, screen_size)) as Box<dyn TouchBackend>
         }
         None => build_adb_input(adb, screen_size),
@@ -96,6 +126,16 @@ pub fn build(
     eprintln!("{message}");
     crate::operation_log::emit_debug(app, crate::operation_log::DebugSource::App, message);
     backend
+}
+
+pub(crate) fn build_native(
+    control: crate::screen::StreamControl,
+    size: (u32, u32),
+) -> Box<dyn TouchBackend> {
+    Box::new(HumanizedTouch::new(
+        Box::new(gesture::StreamTouchBackend::new(control, size)),
+        size,
+    ))
 }
 
 pub(crate) fn build_adb_input(adb: &Adb, screen_size: (u32, u32)) -> Box<dyn TouchBackend> {
@@ -154,6 +194,15 @@ impl TouchBackend for HumanizedTouch {
             swipe_ms,
             settle_ms,
         )
+    }
+
+    fn drag_path(&mut self, mut path: DragPath) -> Result<(), String> {
+        let offset = jitter_offset();
+        path.start = self.jittered(path.start, offset);
+        for step in &mut path.moves {
+            step.point = self.jittered(step.point, offset);
+        }
+        self.inner.drag_path(path)
     }
 
     fn name(&self) -> &'static str {
@@ -221,6 +270,9 @@ mod tests {
                 _: u32,
                 _: u32,
             ) -> Result<(), String> {
+                Ok(())
+            }
+            fn drag_path(&mut self, _: DragPath) -> Result<(), String> {
                 Ok(())
             }
             fn name(&self) -> &'static str {

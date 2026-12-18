@@ -285,12 +285,7 @@ pub(crate) fn start_servant_enhancement_automation(
     let automation_lease = coordinator.reserve(DeviceOperation::Automation(
         AutomationKind::ServantEnhancement,
     ))?;
-    let selected_adb_serial = app
-        .state::<Mutex<AdbDeviceSettings>>()
-        .lock()
-        .unwrap()
-        .selected_adb_serial
-        .clone();
+    let device_target = crate::device::DeviceTarget::current(&app)?;
 
     let state = Arc::new(Mutex::new(ServantEnhancementRunnerState::Starting));
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -320,14 +315,14 @@ pub(crate) fn start_servant_enhancement_automation(
     std::thread::spawn(move || {
         let _automation_lease = automation_lease;
         let Some(AutomationSession {
-            adb: adb_dev,
+            touch,
             sidecar,
             input_size,
             ..
         }) = prepare_automation_session(
             &app,
             server,
-            selected_adb_serial,
+            device_target,
             &_automation_lease,
             &debug::DebugSidecar(debug_sidecar.clone()),
             &cancel,
@@ -356,7 +351,7 @@ pub(crate) fn start_servant_enhancement_automation(
         };
 
         let runner = ServantEnhancementRunner::new(
-            adb_dev,
+            touch,
             sidecar,
             app,
             state,

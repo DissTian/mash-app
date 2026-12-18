@@ -9,7 +9,6 @@ mod cases;
 mod tests;
 
 use crate::commands::debug::{self, DebugSidecar};
-use crate::commands::settings::AdbDeviceSettings;
 use crate::craft_essence_enhancement_runner::CraftEssenceEnhancementRunnerHandle;
 use crate::enhancement_runner::EnhancementRunnerHandle;
 use crate::friend_point_summon_runner::FriendPointSummonRunnerHandle;
@@ -210,7 +209,6 @@ pub(crate) fn bench_run_preset(
     allow_device_input: bool,
     bench_state: crate::ProfileState<BenchState>,
     debug_state: crate::ProfileState<DebugSidecar>,
-    adb_settings_state: crate::ProfileState<Mutex<AdbDeviceSettings>>,
     server_state: crate::ProfileState<Mutex<Server>>,
     handle_state: crate::ProfileState<Mutex<RunnerHandle>>,
     enhancement_handle_state: crate::ProfileState<Mutex<EnhancementRunnerHandle>>,
@@ -241,11 +239,7 @@ pub(crate) fn bench_run_preset(
         return Err("该预设没有可用用例".into());
     }
 
-    let serial = adb_settings_state
-        .lock()
-        .map_err(|_| "ADB 设置锁异常".to_string())?
-        .selected_adb_serial
-        .clone();
+    let device_target = crate::device::DeviceTarget::current(&app)?;
     let server = *server_state.lock().map_err(|_| "服务器设置锁异常".to_string())?;
 
     let state = bench_state.inner().clone();
@@ -274,7 +268,7 @@ pub(crate) fn bench_run_preset(
             state,
             sidecar,
             server,
-            serial,
+            device_target,
             allow_device_input,
         );
     });
@@ -291,17 +285,22 @@ fn run_preset(
     state: BenchState,
     sidecar: Arc<Mutex<Option<SidecarClient>>>,
     server: Server,
-    serial: Option<String>,
+    target: crate::device::DeviceTarget,
     allow_device_input: bool,
 ) {
     let started_at_ms = now_ms();
     let server_label = server.to_string();
-    let device_label = serial.clone().unwrap_or_else(|| "自动选择".to_string());
+    let device_label = match &target {
+        crate::device::DeviceTarget::Adb { serial } => {
+            serial.clone().unwrap_or_else(|| "自动选择".to_string())
+        }
+        crate::device::DeviceTarget::Mumu { vm_index, .. } => format!("MuMu 实例 {vm_index}"),
+    };
     let mut ctx = BenchCtx::new(
         app.clone(),
         sidecar,
         server,
-        serial,
+        target,
         allow_device_input,
     );
     let mut reports = Vec::with_capacity(specs.len());

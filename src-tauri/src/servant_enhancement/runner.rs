@@ -6,13 +6,12 @@
 //! bright/dim state.
 
 use super::*;
-use crate::adb::Adb;
 use crate::runner::LogLevel;
 use crate::screen::{
     EnhancementCurrentLevelResult, FindEnhancementServantGridResult, NormRect, OcrFragment,
     OcrRegionResult, Point, SidecarClient,
 };
-use crate::touch::{self, TouchBackend};
+use crate::touch::TouchBackend;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -905,7 +904,7 @@ pub struct ServantEnhancementRunner {
 
 impl ServantEnhancementRunner {
     pub fn new(
-        adb: Adb,
+        touch: Box<dyn TouchBackend>,
         sidecar: SidecarClient,
         app: crate::ProfileApp,
         state: Arc<Mutex<ServantEnhancementRunnerState>>,
@@ -918,7 +917,6 @@ impl ServantEnhancementRunner {
         flow_test: bool,
         sidecar_cache: Option<Arc<Mutex<Option<SidecarClient>>>>,
     ) -> Self {
-        let touch = touch::build(&adb, &sidecar, &app, screen_size);
         let template_size = (
             ((screen_size.0 as f64 * 223.0 / 2560.0).round() as u32).max(64),
             ((screen_size.1 as f64 * 223.0 / 1440.0).round() as u32).max(64),

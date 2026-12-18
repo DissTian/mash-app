@@ -168,6 +168,8 @@ class TemplateStore:
         mask: Optional[np.ndarray] = None,
         precomputed_gray: Optional[tuple] = None,
         pyramid: bool = False,
+        *,
+        min_alpha: Optional[int] = None,
     ) -> dict:
         return matching._score_template_region(
             img,
@@ -182,6 +184,7 @@ class TemplateStore:
             pyramid,
             static_template_keys=self.static_template_keys,
             template_masks=self.template_masks,
+            min_alpha=min_alpha,
         )
 
     def template_path_for_key(self, template_key: str) -> Optional[str]:

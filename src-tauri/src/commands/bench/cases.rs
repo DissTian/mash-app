@@ -8,6 +8,7 @@
 use super::{BenchCaseReport, BenchCategory, BenchSource};
 use crate::adb;
 use crate::commands::debug::{self, DebugSidecar};
+use crate::device::{ConnectionPurpose, DeviceSession, DeviceTarget};
 use crate::screen::{CvError, NormRect, SidecarClient};
 use crate::server::Server;
 use std::path::PathBuf;
@@ -254,9 +255,10 @@ pub(super) struct BenchCtx {
     app: crate::ProfileApp,
     sidecar: Arc<Mutex<Option<SidecarClient>>>,
     server: Server,
-    serial: Option<String>,
+    target: DeviceTarget,
     allow_device_input: bool,
     adb: Option<adb::Adb>,
+    device: Option<DeviceSession>,
     adb_error: Option<String>,
     image_path: PathBuf,
 }
@@ -266,7 +268,7 @@ impl BenchCtx {
         app: crate::ProfileApp,
         sidecar: Arc<Mutex<Option<SidecarClient>>>,
         server: Server,
-        serial: Option<String>,
+        target: DeviceTarget,
         allow_device_input: bool,
     ) -> Self {
         let image_path = debug::debug_image_path(&app);
@@ -274,9 +276,10 @@ impl BenchCtx {
             app,
             sidecar,
             server,
-            serial,
+            target,
             allow_device_input,
             adb: None,
+            device: None,
             adb_error: None,
             image_path,
         }
@@ -289,7 +292,12 @@ impl BenchCtx {
         if let Some(error) = &self.adb_error {
             return Err(error.clone());
         }
-        let mut device = adb::Adb::new(&self.app, self.serial.clone());
+        let DeviceTarget::Adb { serial } = &self.target else {
+            let message = "当前连接方式不是 ADB".to_string();
+            self.adb_error = Some(message.clone());
+            return Err(message);
+        };
+        let mut device = adb::Adb::new(&self.app, serial.clone());
         match device.connect() {
             Ok(()) => {
                 self.adb = Some(device);
@@ -316,9 +324,19 @@ impl BenchCtx {
     }
 
     fn ensure_stream(&mut self) -> Result<(), String> {
-        self.connect()?;
+        if self.device.is_none() {
+            let target = self.target.clone();
+            self.device = Some(
+                target
+                    .connect(&self.app, ConnectionPurpose::Capture)
+                    .map_err(|error| format!("设备连接失败：{error}"))?,
+            );
+        }
         let state = DebugSidecar(self.sidecar.clone());
-        let device = self.adb.as_ref().ok_or_else(|| "ADB 未连接".to_string())?;
+        let device = self
+            .device
+            .as_ref()
+            .ok_or_else(|| "设备未连接".to_string())?;
         debug::ensure_debug_stream(&self.app, &state, self.server, device)
             .map_err(|error| format!("视频流不可用：{error}"))
     }
@@ -358,9 +376,13 @@ fn prepare_case(id: &str, ctx: &mut BenchCtx) -> Result<(), String> {
 fn measure_once(id: &str, ctx: &mut BenchCtx) -> Result<String, String> {
     match id {
         "adb.connect" => {
-            let mut device = adb::Adb::new(&ctx.app, ctx.serial.clone());
-            device.connect()?;
-            Ok(device.serial().unwrap_or("已连接").to_string())
+            ctx.connect()?;
+            Ok(ctx
+                .adb
+                .as_ref()
+                .and_then(|device| device.serial())
+                .unwrap_or("已连接")
+                .to_string())
         }
         "adb.command" => match ctx.device()?.screen_size() {
             Some((width, height)) => Ok(format!("{width}x{height}")),

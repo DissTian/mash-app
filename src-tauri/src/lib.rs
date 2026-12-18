@@ -4,13 +4,14 @@ mod battle_statistics;
 mod bond_team_autofill;
 mod commands;
 mod craft_essence_enhancement_runner;
+mod device;
 mod device_operation;
 mod enhancement_runner;
 #[cfg(any(test, debug_assertions, feature = "flow-trace"))]
 mod flow_trace;
 mod formation_share;
-mod mcp;
 mod friend_point_summon_runner;
+mod mcp;
 mod models;
 mod operation_log;
 mod packet_capture;
@@ -28,6 +29,7 @@ mod storage_management;
 mod telemetry;
 mod touch;
 
+pub(crate) use profiles::runtime::{ProfileApp, ProfileState};
 #[cfg(test)]
 use sha2::{Digest, Sha256};
 #[cfg(test)]
@@ -37,7 +39,6 @@ use std::io::Write;
 #[cfg(test)]
 use std::path::PathBuf;
 use tauri::Manager;
-pub(crate) use profiles::runtime::{ProfileApp, ProfileState};
 
 use servant_enhancement::{ServantEnhancementQueueStore, ServantEnhancementRunnerHandle};
 use std::sync::Mutex;
@@ -61,13 +62,14 @@ pub(crate) use paths::*;
 // ---------------------------------------------------------------------------
 
 pub fn run() {
-    let requested_profile = match profiles::windows::startup_profile_arg(std::env::args_os().skip(1)) {
-        Ok(profile) => profile,
-        Err(error) => {
-            eprintln!("[profile] {error}");
-            return;
-        }
-    };
+    let requested_profile =
+        match profiles::windows::startup_profile_arg(std::env::args_os().skip(1)) {
+            Ok(profile) => profile,
+            Err(error) => {
+                eprintln!("[profile] {error}");
+                return;
+            }
+        };
     #[cfg(dev)]
     let mut telemetry = telemetry::init();
 
@@ -85,18 +87,18 @@ pub fn run() {
                 let handle = app.handle().clone();
                 profiles::windows::report_open_error(app.handle(), error, move |_| handle.exit(1));
             };
-            let instance = match profiles::instance::claim_application(&data_root, requested_profile)
-            {
-                Ok(Some(instance)) => instance,
-                Ok(None) => {
-                    app.handle().exit(0);
-                    return Ok(());
-                }
-                Err(error) => {
-                    report_open_error(error);
-                    return Ok(());
-                }
-            };
+            let instance =
+                match profiles::instance::claim_application(&data_root, requested_profile) {
+                    Ok(Some(instance)) => instance,
+                    Ok(None) => {
+                        app.handle().exit(0);
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        report_open_error(error);
+                        return Ok(());
+                    }
+                };
             let (profiles, migration) = match profiles::prepare_startup(&data_root) {
                 Ok(startup) => startup,
                 Err(error) => {
@@ -266,15 +268,16 @@ pub fn run() {
             commands::auto_battle::save_auto_battle_profile,
             commands::auto_battle::delete_auto_battle_profile,
             commands::auto_battle::reset_auto_battle_profile,
-            commands::adb::check_adb,
+            device::manager::get_device_connection,
+            device::manager::set_device_backend,
+            device::manager::check_device,
+            device::manager::refresh_devices,
+            device::manager::select_device,
             commands::adb::connect_adb_device,
-            commands::adb::get_selected_adb_device,
-            commands::adb::refresh_adb_devices_with_previews,
             commands::adb::reset_adb_connection,
-            commands::adb::save_adb_screenshot,
+            device::manager::screenshot::save_device_screenshot,
             commands::adb::resolution::get_device_resolution,
             commands::adb::resolution::reset_device_resolution,
-            commands::adb::select_adb_device,
             commands::emulator::get_emulator_options,
             commands::emulator::supports_emulator_selection,
             commands::emulator::add_mumu_installation,

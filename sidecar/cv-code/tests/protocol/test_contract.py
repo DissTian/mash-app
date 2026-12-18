@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 import pytest
 
-from ..paths import CODE_DIR
+from ..paths import CODE_DIR, SCREENSHOTS, SERVERS
 
 # All image commands have a useful response even before a stream is started.
 NO_FRAME = {
@@ -30,6 +30,7 @@ NO_FRAME = {
         },
     },
     "find_interlude_dialogue_choices": {},
+    "read_friend_inventory": {},
     "read_region_luma": {"ok": False, "meanLuma": 0.0},
     "probe_order_change_selection": {"selected": False, "sampleLumas": []},
     "probe_skill_use_dialog": {"found": False, "score": 0.0},
@@ -129,6 +130,40 @@ def test_probe_and_reliability_commands_keep_defaults_and_response_fields(tmp_pa
     assert targets == {"targets": []}
 
 
+def test_friend_inventory_uses_loaded_templates_and_requested_frame():
+    frame = SCREENSHOTS / "friend_point_summon" / "inventory_sale_ten.jpg"
+    loaded, result = exchange(
+        {"cmd": "load_templates", "dir": str(SERVERS / "cn" / "templates")},
+        {"cmd": "read_friend_inventory", "imagePath": str(frame), "id": 42},
+    )
+    assert loaded["ok"]
+    assert result["id"] == 42
+    assert result["page"] == "sale"
+    assert result["selected"] and not result["clear"]
+
+
+def test_ce_grid_reports_current_target_even_without_neighbouring_bars(tmp_path):
+    frame = cv2.imread(str(SCREENSHOTS / "enhancement/craft_essence/select_ce_with_existing_target.png"))
+    # Keep only the selected, locked 44/50 card. All other slots are empty.
+    frame[484:, :] = 0
+    frame[:, 304:] = 0
+    path = tmp_path / "single_ce.png"
+    assert cv2.imwrite(str(path), frame)
+    *_, result = exchange(
+        {"cmd": "set_server", "server": "CN"},
+        {"cmd": "load_templates", "dir": str(SERVERS / "shared/templates"), "keyPrefix": "shared"},
+        {"cmd": "load_templates", "dir": str(SERVERS / "cn/templates"), "append": True},
+        {
+            "cmd": "read_craft_essence_grid", "imagePath": str(path), "id": 42,
+            "anchorTemplateKey": "enhancement_ce/item_ce_bar_bronze", "anchorTemplateReferenceWidth": 1920,
+        },
+    )
+    assert result["id"] == 42 and result["found"]
+    (target,) = result["cells"]
+    assert target["currentTarget"] and target["locked"]
+    assert (target["level"], target["levelCap"]) == (44, 50)
+
+
 def test_bad_input_and_stream_failures_leave_repl_available():
     invalid, unknown, start, touch, frame, stop, ping = exchange(
         "{",
@@ -214,3 +249,18 @@ def test_exit_releases_stream_and_worker_without_reply(cv_session, monkeypatch, 
     cv.main()
     assert sorted(closed) == ["stream", "worker"]
     assert capsys.readouterr().out == ""
+
+
+def test_native_commands_reject_bad_targets_without_starting_android():
+    start, snapshot, unknown, touch, ping = exchange(
+        {"id": 21, "cmd": "start_mumu_stream", "source": "scrcpy", "jarPath": __file__},
+        {"id": 22, "cmd": "mumu_snapshot"},
+        {"id": 23, "cmd": "start_stream", "source": "other"},
+        {"id": 24, "cmd": "touch"},
+        {"id": 25, "cmd": "ping"},
+    )
+    assert start["id"] == 21 and not start["ok"] and "MuMu" in start["error"]
+    assert snapshot["id"] == 22 and not snapshot["ok"] and "MuMu" in snapshot["error"]
+    assert "unsupported stream source" in unknown["error"]
+    assert touch["error"] == "stream not started"
+    assert ping["ok"]

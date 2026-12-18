@@ -48,7 +48,6 @@ pub use team_verification::{
     TeamCheckIssue, TeamVerificationControl, TeamVerificationDecision, TeamVerificationReport,
 };
 
-use crate::adb::Adb;
 use crate::battle_statistics::BattleRunRecorder;
 use crate::commands::settings::CommandCodeMode;
 use crate::screen::{
@@ -56,7 +55,7 @@ use crate::screen::{
     SidecarClient, SkillUseDialogProbe, SupportCeArtworkCheck, SupportCeIconCheck,
     SupportCeVerificationOptions, SupportCeVerificationResult, SupportRowMatch,
 };
-use crate::touch::{self, TouchBackend};
+use crate::touch::TouchBackend;
 #[cfg(test)]
 use crate::GrandCardRuleSlotConfig;
 #[cfg(test)]
@@ -227,11 +226,11 @@ pub struct Runner {
     /// when a supposedly-ready skill turns out to be on cooldown.
     auto_skill_label_texts: [String; 9],
     /// Pluggable touch-injection backend (see `touch::TouchBackend`).
-    /// Chooses scrcpy when available, otherwise ADB Input.
+    /// Bound to the same device as the recognition stream.
     /// The runner just calls `tap` / `swipe` /
     /// `swipe_with_settle` against the trait.
     touch: Box<dyn TouchBackend>,
-    diagnostic_adb: Adb,
+    device: crate::device::DeviceSession,
 }
 
 impl Runner {
@@ -245,7 +244,8 @@ impl Runner {
         run_recorder: Option<BattleRunRecorder>,
     ) -> Self {
         let crate::commands::automation::AutomationSession {
-            adb,
+            device,
+            touch,
             sidecar,
             input_size: (screen_w, screen_h),
             frame_size: (frame_w, frame_h),
@@ -260,14 +260,13 @@ impl Runner {
             #[cfg(dev)]
             run_id,
         } = plan;
-        let touch = touch::build(&adb, &sidecar, &app_handle, (screen_w, screen_h));
         let rank_up_quest = config.rank_up_quest.clone().map(RankUpQuestRuntime::new);
         let interlude_quest = config
             .interlude_quest
             .clone()
             .map(InterludeQuestRuntime::new);
         Self {
-            diagnostic_adb: adb,
+            device,
             touch,
             sidecar: Some(sidecar),
             sidecar_cache,
