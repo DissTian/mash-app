@@ -13,7 +13,7 @@
 
 | 画面 | 行为 |
 | --- | --- |
-| `Main` / `ChaldeaGate` | 页面识别稳定后，各点击一次右侧滚动条顶部，再逐屏向下查找入口。点击后等待目标页识别稳定；若仍稳定停在原页，重新定位同一入口并有限重试，不在原页执行下一步操作 |
+| `Main` / `ChaldeaGate` | 页面识别稳定后，先在当前页查找入口；未找到且滚动条滑块不在顶部时逐屏向上滑，并在每次滑动后继续查找入口；到顶仍未找到才逐屏向下查找。列表没有滚动条时最多滑一次确认，探测失败按仍可滚动处理。点击后等待目标页识别稳定；若仍稳定停在原页，重新定位同一入口并有限重试，不在原页执行下一步操作 |
 | `InterludeQuest` / `InterludeStage` | 扫描当前可见任务行；有可点行就选最上面一个，否则向下滚动；到底后结束或返回 02 |
 | `QuestConfirm` / `NoBattleQuestConfirm` | 点开始/任务开始 |
 | `DialogueBattleQuestConfirm` | 剧情选择会影响战斗的前置提示。点「开始」后继续等待普通任务确认 |
@@ -36,6 +36,7 @@
 | `RetreatNotice` | 仅在本次运行有待确认撤退时点关闭，再记录撤退并检查连续失败上限；否则忽略该识别结果 |
 | `MasterMissionUpdate` | 「御主任务已更新」弹窗优先于背后的舞台列表；点击左侧「关闭」，保留返回状态，下一轮重新识别 |
 | `InterludeUnlocked` | 同时匹配「已开放！」和右侧「前往幕间物语」；点击检测到的右侧按钮，等待返回幕间列表 |
+| `InterludeCompletion`（强化关卡开放） | 国服同时匹配「强化关卡」标题和「已开放」文字，点击居中的「关闭」后继续等待当前阶段画面；其它通关提示不按此处理，继续按未知画面等待 |
 | `Battle` / `Attack` / 结算 | 复用普通战斗与结算流程；看到战斗或结算就清除进战斗等待标记，结算 Continue 关闭后等待返回列表 |
 | `Unknown`（任务报酬） | 任务进行中或返回列表时，OCR 同时确认报酬标题和下方按钮后关闭；下一轮重新识别，允许连续弹出 |
 
@@ -79,5 +80,6 @@
 
 - `cv.json` 新增 `Main`、`ChaldeaGate`、`InterludeQuest`、`InterludeStage`、三种确认弹窗、三种编队弹窗、`FormationEditor`、`TeamConfirmInterlude`、`Dialog`、`DialogSkipConfirm`、`BattleContinue`、`RetreatNotice`、`CharmConfirm`。
 - `Main` 的 `detect` 是两个候选锚点（`templateOptions`）：右上角「终端」`main/text_terminal`，以及同一位置在活动期间显示的「活动报酬」`main/button_event_reward`（国服会用活动报酬按钮占掉终端的位置，只认终端时主界面会被判成未知画面，导航和舞台恢复都会卡住）。两个锚点都在右上角同一区域，判定结果一致。
+- `Main` 和 `ChaldeaGate` 的 `scroll_thumb_start` 元素在整条右侧轨道范围内用共享滚动条滑块模板探测：命中且位置在顶部时列表已到顶，命中但位置靠下时继续向上滑并逐页查找入口；探测不到滑块且已滑过一次视为列表无需滚动；探测失败按仍可滚动处理，由次数上限兜底。舞台恢复回到终端时列表会停留在上次位置，不能只点一次滚动条顶部再向下扫描。
 - 模板目录 `servers/cn/templates/interlude/`、`servers/cn/templates/main/`，均按 1920×1080 采集并设置 `templateReferenceWidth: 1920`（共享模板沿用 2560 参考）。
 - 离线测试：`sidecar/cv-code/tests/test_cv.py` 使用 `tests/test_data/interlude/` 的 960×540 截图验证行识别、列表检测、剧情选项定位和跳过确认；`tests/test_data/screenshots/main_event_reward_cn.png`、`main_terminal_cn.png` 在 1280/1920/2560 三种宽度下验证两种主界面锚点都能识别为 `Main`。

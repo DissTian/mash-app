@@ -23,11 +23,14 @@ const LIST_REGION: NormRect = NormRect {
 const LIST_SCROLL_X: f64 = 0.90;
 const LIST_SCROLL_TOP: f64 = 0.30;
 const LIST_SCROLL_BOTTOM: f64 = 0.80;
-const NAVIGATION_SCROLL_TOP: Point = Point::new(0.982, 0.143);
 const MAIN_SCROLL_X: f64 = 0.85;
 const MAIN_SCROLL_TOP: f64 = 0.30;
 const MAIN_SCROLL_BOTTOM: f64 = 0.72;
 const MAX_NAVIGATION_SWIPES: u8 = 8;
+const MAX_NAVIGATION_TOP_SWIPES: u8 = 24;
+/// Offline list captures place the scrollbar thumb's top cap at y≈0.146 when
+/// the list is on its first page; a one-page scroll moves it to y≈0.213.
+const NAVIGATION_SCROLL_TOP_MAX_Y: f64 = 0.17;
 const MAX_NAVIGATION_ATTEMPTS: u8 = 3;
 const NAVIGATION_SETTLE: Duration = Duration::from_millis(750);
 const NAVIGATION_RETRY_DELAY: Duration = Duration::from_secs(3);
@@ -133,6 +136,27 @@ struct InterludeNavigation {
     attempts: u8,
 }
 
+/// Scroll position of one navigation list (terminal or Chaldea Gate menu).
+///
+/// The lists remember where the player left them, so after a stage recovery
+/// the terminal can reopen at the bottom with「迦勒底之门」already scrolled out
+/// of view. Reset to the top before the downward entry scan instead of
+/// assuming the list starts there.
+#[derive(Default)]
+struct InterludeNavigationScroll {
+    top_done: bool,
+    top_swipes: u8,
+    forward_swipes: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterludeScrollbarProbe {
+    AtTop,
+    Scrolled,
+    Missing,
+    Failed,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum NavigationGate {
     Ready,
@@ -184,10 +208,8 @@ pub(crate) struct InterludeQuestRuntime {
     pub(crate) config: InterludeWorkflowConfig,
     pub(crate) phase: InterludeQuestPhase,
     pub(crate) current_list: InterludeListKind,
-    main_top_clicked: bool,
-    gate_top_clicked: bool,
-    main_swipes: u8,
-    gate_swipes: u8,
+    main_scroll: InterludeNavigationScroll,
+    gate_scroll: InterludeNavigationScroll,
     navigation: InterludeNavigation,
     list_swipes: u8,
     result_popup_taps: u8,
@@ -246,10 +268,8 @@ impl InterludeQuestRuntime {
             config,
             phase: InterludeQuestPhase::NavigateMain,
             current_list: InterludeListKind::Root,
-            main_top_clicked: false,
-            gate_top_clicked: false,
-            main_swipes: 0,
-            gate_swipes: 0,
+            main_scroll: InterludeNavigationScroll::default(),
+            gate_scroll: InterludeNavigationScroll::default(),
             navigation: InterludeNavigation::default(),
             list_swipes: 0,
             result_popup_taps: 0,
@@ -633,6 +653,29 @@ fn interlude_title_signature_matches(left: &str, right: &str) -> bool {    if le
     }
 }
 
+/// Decide when the entry list is back on its first page. A list that fits on
+/// one screen has no scrollbar thumb, so one swipe is enough to confirm it.
+fn interlude_navigation_top_finished(at_top: bool, has_thumb: bool, top_swipes: u8) -> bool {
+    at_top
+        || (top_swipes > 0 && !has_thumb)
+        || top_swipes >= MAX_NAVIGATION_TOP_SWIPES
+}
+
+/// CN shows「强化关卡 … 已开放！」after a quest clear. Require both the
+/// title and the「已开放」text so the other completion notices that share
+/// the `InterludeCompletion` screen keep their own handling paths.
+fn interlude_rank_up_unlock_ready(
+    server: Server,
+    title_found: bool,
+    open_found: bool,
+) -> bool {
+    server == Server::Cn && title_found && open_found
+}
+
+fn interlude_scrollbar_is_at_top(y: f64) -> bool {
+    y <= NAVIGATION_SCROLL_TOP_MAX_Y
+}
+
 fn interlude_transition_message(phase: InterludeQuestPhase) -> Option<&'static str> {
     match phase {
         InterludeQuestPhase::NavigateMain | InterludeQuestPhase::NavigateGate => None,
@@ -737,14 +780,12 @@ impl Runner {
         match target {
             InterludeQuestPhase::NavigateMain => {
                 runtime.phase = InterludeQuestPhase::NavigateMain;
-                runtime.main_top_clicked = false;
-                runtime.main_swipes = 0;
+                runtime.main_scroll = InterludeNavigationScroll::default();
                 Some("已回到主界面，重新进入幕间物语列表")
             }
             _ => {
                 runtime.phase = InterludeQuestPhase::NavigateGate;
-                runtime.gate_top_clicked = false;
-                runtime.gate_swipes = 0;
+                runtime.gate_scroll = InterludeNavigationScroll::default();
                 Some("已回到迦勒底之门，重新进入幕间物语列表")
             }
         }
@@ -793,6 +834,7 @@ impl Runner {
                         runtime.phase = InterludeQuestPhase::NavigateMain;
                     } else if screen == Screen::ChaldeaGate {
                         runtime.phase = InterludeQuestPhase::NavigateGate;
+                        runtime.gate_scroll = InterludeNavigationScroll::default();
                     } else if matches!(screen, Screen::InterludeQuest | Screen::InterludeStage) {
                         runtime.navigation_done = true;
                         if screen == Screen::InterludeStage {
@@ -1129,10 +1171,8 @@ impl Runner {
             runtime.stage_wait_polls = 0;
             runtime.navigation_done = false;
             runtime.saw_battle_result = false;
-            runtime.main_top_clicked = false;
-            runtime.gate_top_clicked = false;
-            runtime.main_swipes = 0;
-            runtime.gate_swipes = 0;
+            runtime.main_scroll = InterludeNavigationScroll::default();
+            runtime.gate_scroll = InterludeNavigationScroll::default();
             runtime.navigation = InterludeNavigation::default();
             runtime.list_swipes = 0;
             runtime.awaiting_battle_start = false;
@@ -1273,18 +1313,18 @@ impl Runner {
     }
 
     fn handle_interlude_navigate_main(&mut self) -> AutomationResult<()> {
-        if self.tap_interlude_navigation_top(false) {
-            return Ok(());
-        }
         if self.tap_named_entry("main/main_chaldea_gate", "迦勒底之门", NAV_ENTRY_REGION)? {
             self.note_interlude_navigation_attempt("迦勒底之门", true);
+            return Ok(());
+        }
+        if self.reset_interlude_navigation_top(false)? {
             return Ok(());
         }
         {
             let Some(runtime) = self.interlude_quest.as_mut() else {
                 return Ok(());
             };
-            if runtime.main_swipes >= MAX_NAVIGATION_SWIPES {
+            if runtime.main_scroll.forward_swipes >= MAX_NAVIGATION_SWIPES {
                 self.fail_action(
                     "InterludeQuest",
                     "寻找迦勒底之门入口",
@@ -1292,7 +1332,7 @@ impl Runner {
                 );
                 return Ok(());
             }
-            runtime.main_swipes += 1;
+            runtime.main_scroll.forward_swipes += 1;
         }
         self.emit_debug("InterludeQuest", "主界面滚动查找迦勒底之门入口");
         self.scroll_interlude_navigation_down();
@@ -1300,18 +1340,18 @@ impl Runner {
     }
 
     fn handle_interlude_navigate_gate(&mut self) -> AutomationResult<()> {
-        if self.tap_interlude_navigation_top(true) {
-            return Ok(());
-        }
         if self.tap_named_entry("main/main_interlude", "幕间物语", NAV_ENTRY_REGION)? {
             self.note_interlude_navigation_attempt("幕间物语", true);
+            return Ok(());
+        }
+        if self.reset_interlude_navigation_top(true)? {
             return Ok(());
         }
         {
             let Some(runtime) = self.interlude_quest.as_mut() else {
                 return Ok(());
             };
-            if runtime.gate_swipes >= MAX_NAVIGATION_SWIPES {
+            if runtime.gate_scroll.forward_swipes >= MAX_NAVIGATION_SWIPES {
                 self.fail_action(
                     "InterludeQuest",
                     "寻找幕间物语入口",
@@ -1319,30 +1359,107 @@ impl Runner {
                 );
                 return Ok(());
             }
-            runtime.gate_swipes += 1;
+            runtime.gate_scroll.forward_swipes += 1;
         }
         self.emit_debug("InterludeQuest", "迦勒底之门菜单滚动查找幕间物语入口");
         self.scroll_interlude_navigation_down();
         Ok(())
     }
 
-    fn tap_interlude_navigation_top(&mut self, gate: bool) -> bool {
-        let Some(runtime) = self.interlude_quest.as_mut() else {
-            return false;
+    /// Move the navigation list toward its first page while the caller
+    /// searches each page for the entry. Returns `true` while an upward swipe
+    /// was issued and the caller should re-probe on the next frame. A single
+    /// tap on the scrollbar top only pages the list up, so a terminal restored
+    /// at the bottom can still stop short of「迦勒底之门」and scroll past it on
+    /// the downward scan.
+    fn reset_interlude_navigation_top(&mut self, gate: bool) -> AutomationResult<bool> {
+        let (top_done, top_swipes) = match self.interlude_quest.as_ref() {
+            Some(runtime) => {
+                let scroll = if gate {
+                    &runtime.gate_scroll
+                } else {
+                    &runtime.main_scroll
+                };
+                (scroll.top_done, scroll.top_swipes)
+            }
+            None => return Ok(false),
         };
-        let clicked = if gate {
-            &mut runtime.gate_top_clicked
-        } else {
-            &mut runtime.main_top_clicked
+        if top_done {
+            return Ok(false);
+        }
+        let screen_name = if gate { "ChaldeaGate" } else { "Main" };
+        let (at_top, has_thumb) = match self.probe_interlude_navigation_scrollbar(screen_name)? {
+            InterludeScrollbarProbe::AtTop => (true, true),
+            InterludeScrollbarProbe::Scrolled => (false, true),
+            InterludeScrollbarProbe::Missing => (false, false),
+            // Never treat a failed probe as evidence that the terminal does
+            // not scroll; the bounded swipe budget owns the fallback.
+            InterludeScrollbarProbe::Failed => (false, true),
         };
-        if std::mem::replace(clicked, true) {
-            return false;
+        // A list that fits on one screen has no scrollbar. Only trust that
+        // after one swipe, so a missed thumb match on a scrolled list does not
+        // end the reset immediately.
+        let finished = interlude_navigation_top_finished(at_top, has_thumb, top_swipes);
+        if finished {
+            if let Some(runtime) = self.interlude_quest.as_mut() {
+                let scroll = if gate {
+                    &mut runtime.gate_scroll
+                } else {
+                    &mut runtime.main_scroll
+                };
+                scroll.top_done = true;
+                scroll.top_swipes = 0;
+                scroll.forward_swipes = 0;
+            }
+            self.emit_debug("InterludeQuest", "入口列表已回到顶部，开始向下查找入口");
+            return Ok(false);
         }
-        self.emit_debug("InterludeQuest", "点击入口列表滚动条顶部");
-        if self.tap_at("InterludeQuest", NAVIGATION_SCROLL_TOP) {
-            thread::sleep(ACTION_DELAY);
+        if let Some(runtime) = self.interlude_quest.as_mut() {
+            let scroll = if gate {
+                &mut runtime.gate_scroll
+            } else {
+                &mut runtime.main_scroll
+            };
+            scroll.top_swipes += 1;
         }
-        true
+        self.emit_debug("InterludeQuest", "入口列表向上滚动到顶部");
+        self.scroll_interlude_navigation_up();
+        Ok(true)
+    }
+
+    fn probe_interlude_navigation_scrollbar(
+        &mut self,
+        screen_name: &str,
+    ) -> AutomationResult<InterludeScrollbarProbe> {
+        match self
+            .sidecar()
+            .find_element_by_name(None, screen_name, "scroll_thumb_start")
+            .recoverable()?
+        {
+            Ok(result) if !result.found => Ok(InterludeScrollbarProbe::Missing),
+            Ok(result) if interlude_scrollbar_is_at_top(result.y) => {
+                Ok(InterludeScrollbarProbe::AtTop)
+            }
+            Ok(_) => Ok(InterludeScrollbarProbe::Scrolled),
+            Err(error) => {
+                self.emit_debug(
+                    "InterludeQuest",
+                    &format!("探测 {screen_name} 入口列表滚动条失败: {error}"),
+                );
+                Ok(InterludeScrollbarProbe::Failed)
+            }
+        }
+    }
+
+    fn scroll_interlude_navigation_up(&mut self) {
+        let _ = self.swipe_with_settle_at(
+            "InterludeQuest",
+            Point::new(MAIN_SCROLL_X, MAIN_SCROLL_TOP),
+            Point::new(MAIN_SCROLL_X, MAIN_SCROLL_BOTTOM),
+            500,
+            250,
+        );
+        thread::sleep(ACTION_DELAY);
     }
 
     fn scroll_interlude_navigation_down(&mut self) {
@@ -2118,6 +2235,47 @@ impl Runner {
         Ok(())
     }
 
+    /// Close the CN「强化关卡已开放！」notice. The game returns to the
+    /// interlude list afterwards; keep the current phase so the existing
+    /// return/role detection decides where to continue.
+    pub(crate) fn handle_interlude_rank_up_unlock(&mut self) -> AutomationResult<bool> {
+        if self.server != Server::Cn {
+            return Ok(false);
+        }
+        let title = self
+            .probe_interlude_completion_element("rank_up_unlock_title")?
+            .is_some();
+        let open = if title {
+            self.probe_interlude_completion_element("rank_up_unlock_open")?
+                .is_some()
+        } else {
+            false
+        };
+        if !interlude_rank_up_unlock_ready(self.server, title, open) {
+            return Ok(false);
+        }
+        let Some(close) = self.probe_interlude_completion_element("rank_up_unlock_close")? else {
+            return Ok(false);
+        };
+        self.emit("InterludeQuest", "检测到强化关卡已开放，点击关闭");
+        self.tap_at("InterludeQuest", close);
+        thread::sleep(ACTION_DELAY);
+        Ok(true)
+    }
+
+    fn probe_interlude_completion_element(
+        &mut self,
+        element: &str,
+    ) -> AutomationResult<Option<Point>> {
+        Ok(self
+            .sidecar()
+            .find_element_by_name(None, "InterludeCompletion", element)
+            .recoverable()?
+            .ok()
+            .filter(|result| result.found)
+            .map(|result| Point::new(result.x, result.y)))
+    }
+
     pub(crate) fn handle_interlude_master_mission_update(&mut self) -> AutomationResult<()> {
         let close = self
             .sidecar()
@@ -2414,6 +2572,8 @@ mod tests {
 
         assert_eq!(runtime.phase, InterludeQuestPhase::NavigateMain);
         assert!(!runtime.navigation_done);
+        assert!(!runtime.main_scroll.top_done);
+        assert_eq!(runtime.main_scroll.forward_swipes, 0);
         assert_eq!(runtime.completed_count, 0);
     }
 
@@ -2486,6 +2646,45 @@ mod tests {
         let mut nav = InterludeNavigation::default();
         nav.note_attempt(tap);
         assert_eq!(nav.gate(source, target, Screen::Unknown, tap + NAVIGATION_SWITCH_TIMEOUT), NavigationGate::TimedOut);
+    }
+
+    #[test]
+    fn navigation_resets_to_the_top_before_scanning_for_an_entry() {
+        assert!(interlude_navigation_top_finished(true, true, 0));
+        assert!(!interlude_navigation_top_finished(false, true, 0));
+        assert!(!interlude_navigation_top_finished(
+            false,
+            true,
+            MAX_NAVIGATION_TOP_SWIPES - 1
+        ));
+        assert!(interlude_navigation_top_finished(
+            false,
+            true,
+            MAX_NAVIGATION_TOP_SWIPES
+        ));
+        // A terminal left at the bottom still has its scrollbar thumb, while
+        // a list that fits on one screen has none.
+        assert!(interlude_navigation_top_finished(false, false, 1));
+        assert!(!interlude_navigation_top_finished(false, false, 0));
+    }
+
+    #[test]
+    fn navigation_scroll_top_threshold_separates_top_and_scrolled_thumbs() {
+        assert!(interlude_scrollbar_is_at_top(0.146));
+        assert!(interlude_scrollbar_is_at_top(NAVIGATION_SCROLL_TOP_MAX_Y));
+        assert!(!interlude_scrollbar_is_at_top(0.213));
+        assert!(!interlude_scrollbar_is_at_top(
+            NAVIGATION_SCROLL_TOP_MAX_Y + 0.001
+        ));
+    }
+
+    #[test]
+    fn rank_up_unlock_notice_requires_the_cn_title_and_open_text() {
+        assert!(interlude_rank_up_unlock_ready(Server::Cn, true, true));
+        assert!(!interlude_rank_up_unlock_ready(Server::Cn, true, false));
+        assert!(!interlude_rank_up_unlock_ready(Server::Cn, false, true));
+        assert!(!interlude_rank_up_unlock_ready(Server::Jp, true, true));
+        assert!(!interlude_rank_up_unlock_ready(Server::Tw, true, true));
     }
 
     #[test]

@@ -57,6 +57,43 @@ def test_cn_main_detection_still_accepts_the_terminal_anchor(cv_session, size):
     assert result["score"] >= 0.72
 
 
+@pytest.mark.parametrize("size", ((1280, 720), (1920, 1080), (2560, 1440)))
+def test_cn_main_scroll_thumb_probe_locates_the_terminal_list_top(cv_session, size):
+    """Stage recovery can reopen the terminal with the list scrolled down.
+
+    Interlude navigation resets the entry list to the top by following this
+    thumb probe instead of tapping the scrollbar once, so it must recognize
+    the list-top position at every supported stream size.
+    """
+    _load_friend_request_assets(cv_session)
+    image = cv2.imread(str(SCREENSHOTS / "main/terminal_cn.png"))
+    assert image is not None
+    if (image.shape[1], image.shape[0]) != size:
+        image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+
+    at_top = cv_elements._find_element_by_name(
+        cv_session.ocr_service,
+        cv_session.settings,
+        cv_session.store,
+        image,
+        "Main",
+        "scroll_thumb_start",
+    )
+    assert at_top["found"], at_top
+    assert at_top["y"] <= 0.17
+
+    without_thumb = image.copy()
+    without_thumb[:, int(without_thumb.shape[1] * 0.94) :] = 0
+    assert not cv_elements._find_element_by_name(
+        cv_session.ocr_service,
+        cv_session.settings,
+        cv_session.store,
+        without_thumb,
+        "Main",
+        "scroll_thumb_start",
+    )["found"]
+
+
 @pytest.mark.parametrize("size", ((2560, 1440), (1920, 1080), (1280, 720)))
 def test_friend_limit_dialog_is_detected_over_the_friend_request_page(cv_session, size):
     _load_friend_request_assets(cv_session)

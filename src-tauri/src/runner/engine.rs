@@ -471,6 +471,18 @@ impl Runner {
                 | Screen::InterludeMap
                 | Screen::InterludeStory
                 | Screen::InterludeCompletion => {
+                    if screen == Screen::InterludeCompletion
+                        && self.interlude_quest_active()
+                        && self.handle_interlude_rank_up_unlock()?
+                    {
+                        if matches!(*self.run.state.lock().unwrap(), RunnerState::Error { .. }) {
+                            return Ok(());
+                        }
+                        unknown_count = 0;
+                        last_detected_screen = screen;
+                        thread::sleep(POLL_INTERVAL);
+                        continue;
+                    }
                     unknown_count += 1;
                     let timeout = self.config.unknown_screen_timeout_count;
                     if unknown_count >= timeout {

@@ -365,6 +365,52 @@ def test_newly_unlocked_interlude_detects_the_go_button_not_profile_close(cv_ses
     )["found"]
 
 
+def test_cn_rank_up_unlock_notice_detects_its_center_close_button(cv_session):
+    screen = "InterludeCompletion"
+    image = _interlude_fixture("rank_up_unlock.jpg")
+
+    assert (
+        cv_screen._detect_screen(cv_session.settings, cv_session.store, image)["screen"]
+        == screen
+    )
+    for name in ("rank_up_unlock_title", "rank_up_unlock_open"):
+        assert cv_elements._find_element_by_name(
+            cv_session.ocr_service,
+            cv_session.settings,
+            cv_session.store,
+            image,
+            screen,
+            name,
+        )["found"], name
+    close = cv_elements._find_element_by_name(
+        cv_session.ocr_service,
+        cv_session.settings,
+        cv_session.store,
+        image,
+        screen,
+        "rank_up_unlock_close",
+    )
+    assert close["found"], close
+    assert 0.47 < close["x"] < 0.53
+    assert 0.74 < close["y"] < 0.84
+
+    for fixture in (
+        "profile_update.jpg",
+        "start_confirm.jpg",
+        "story_confirm.jpg",
+        "quest_reward.jpg",
+    ):
+        other = _interlude_fixture(fixture)
+        assert not cv_elements._find_element_by_name(
+            cv_session.ocr_service,
+            cv_session.settings,
+            cv_session.store,
+            other,
+            screen,
+            "rank_up_unlock_title",
+        )["found"], fixture
+
+
 def test_interlude_dialogue_three_choices_without_text():
     frame = np.zeros((540, 960, 3), dtype=np.uint8)
     for y in (134, 228, 322):

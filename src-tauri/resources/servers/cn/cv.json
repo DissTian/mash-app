@@ -1113,6 +1113,17 @@
               },
               "threshold": 0.7,
               "templateReferenceWidth": 1920
+            },
+            "scroll_thumb_start": {
+              "template": "shared/ui_scroll_bar_start",
+              "masked": true,
+              "region": {
+                "x": 0.945,
+                "y": 0.12,
+                "w": 0.055,
+                "h": 0.8
+              },
+              "threshold": 0.8
             }
           }
         }
@@ -1143,6 +1154,17 @@
               },
               "threshold": 0.7,
               "templateReferenceWidth": 1920
+            },
+            "scroll_thumb_start": {
+              "template": "shared/ui_scroll_bar_start",
+              "masked": true,
+              "region": {
+                "x": 0.945,
+                "y": 0.12,
+                "w": 0.055,
+                "h": 0.8
+              },
+              "threshold": 0.8
             }
           }
         }
