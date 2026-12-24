@@ -988,6 +988,7 @@ pub enum Screen {
 pub(super) const BATTLE_DETECTION_SCREENS: &[&str] = &[
     "RankUpQuest",
     "TeamConfirm",
+    "TeamConfirmInterlude",
     "TeamChange",
     "OwnedGrandCePopup",
     "SupportSelect",

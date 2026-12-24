@@ -73,6 +73,28 @@ fn battle_load_retries_only_after_delay_and_consecutive_team_confirm_polls() {
 }
 
 #[test]
+fn battle_load_retries_on_team_confirm_interlude() {
+    let mut battle = BattleState::new();
+    let at = Instant::now();
+    battle.transition(BattleFlowEvent::QuestStartTapped {
+        source: BattleLoadSource::TeamConfirm,
+        at,
+    });
+    assert_eq!(
+        battle.observe_battle_load(Screen::TeamConfirmInterlude, at + Duration::from_secs(4), 100),
+        BattleLoadGate::Waiting
+    );
+    assert_eq!(
+        battle.observe_battle_load(
+            Screen::TeamConfirmInterlude,
+            at + Duration::from_millis(4500),
+            100
+        ),
+        BattleLoadGate::RetryStart { attempt: 2 }
+    );
+}
+
+#[test]
 fn battle_load_unknown_and_other_screens_break_retry_confirmation() {
     for screen in [
         Screen::Unknown,

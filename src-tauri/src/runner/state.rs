@@ -458,7 +458,7 @@ fn observe_battle_load_wait(
     }
 
     wait.polls = wait.polls.saturating_add(1);
-    wait.team_confirm_polls = if screen == Screen::TeamConfirm
+    wait.team_confirm_polls = if is_team_confirm_screen(screen)
         && at.saturating_duration_since(wait.last_tap_at) >= QUEST_START_RETRY_DELAY
     {
         wait.team_confirm_polls.saturating_add(1)

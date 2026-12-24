@@ -36,6 +36,7 @@ pub(crate) use coords::*;
 pub(crate) use grand::*;
 pub(crate) use interlude_quest::*;
 pub(crate) use party::*;
+pub(crate) use prebattle::is_team_confirm_screen;
 use progress::{RunStatistics, Settlement, SupportSearch};
 pub(crate) use rank_up_quest::*;
 pub(crate) use results::*;

@@ -13,7 +13,7 @@
 | 画面 | 行为与下一步 |
 | --- | --- |
 | `SupportSelect` | 筛选助战，进入队伍确认；无匹配时滚动或刷新 |
-| `TeamConfirm` | 统一检查编队，失败时暂停；点击开始后等待加载 |
+| `TeamConfirm` / `TeamConfirmInterlude` | 统一检查编队，失败时暂停；点击开始后等待加载 |
 | `OwnedGrandCePopup` | 国服识别到仍打开的「概念礼装选择」后，尝试点击「取消」并等待队伍确认；超时请用户手动恢复 |
 | `TeamChange` / `ServantSelect` | 战前队伍调整与成员选择，完成后返回确认 |
 | `Battle` | 等待攻击按钮可用，再执行技能和敌方目标选择 |
@@ -23,7 +23,7 @@
 | `BattleResultContinue` | 重复关卡时返回助战选择，并重置战斗上下文 |
 | `APRecovery` | 按配置恢复 AP，再交回页面路由 |
 
-`TeamConfirm` / `TeamChange` 同时检测队伍栏和右下按钮以区分页面。国服「概念礼装选择」标题优先于背景的队伍页面，停止后重启也进入弹窗恢复流程。助战页使用独立页面锚点。`BattleAction` 仅指攻击按钮已可用的处理阶段，不是独立画面。
+`TeamConfirm` / `TeamChange` 同时检测队伍栏和右下按钮以区分页面。国服带「战斗开始」按钮的队伍确认页识别为 `TeamConfirmInterlude`，与 `TeamConfirm` 共用编队检查、开始点击、加载补点和助战退出判断。国服「概念礼装选择」标题优先于背景的队伍页面，停止后重启也进入弹窗恢复流程。助战页使用独立页面锚点。`BattleAction` 仅指攻击按钮已可用的处理阶段，不是独立画面。
 
 ## 内部状态
 

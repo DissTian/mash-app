@@ -1,5 +1,6 @@
 use std::{thread, time::Duration};
 
+use crate::runner::is_team_confirm_screen;
 use crate::screen::Screen;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,7 +14,7 @@ pub(in crate::runner) enum SearchOutcome {
 
 impl SearchOutcome {
     pub(in crate::runner) fn on_screen_exit(screen: Screen, selection_sent: bool) -> Self {
-        if screen == Screen::TeamConfirm && selection_sent {
+        if is_team_confirm_screen(screen) && selection_sent {
             Self::Selected
         } else {
             Self::LeftScreen
@@ -193,6 +194,10 @@ mod tests {
             (
                 SearchOutcome::on_screen_exit(Screen::TeamConfirm, false),
                 "left_screen",
+            ),
+            (
+                SearchOutcome::on_screen_exit(Screen::TeamConfirmInterlude, true),
+                "selected",
             ),
             (
                 SearchOutcome::on_screen_exit(Screen::Battle, true),

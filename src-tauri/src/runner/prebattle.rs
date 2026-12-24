@@ -6,6 +6,13 @@
 use super::team_verification::{TeamArtworkLoadGate, TeamArtworkLoadWait, TEAM_ARTWORK_LOAD_POLL};
 use super::*;
 
+/// CN confirms quests with either 「开始任务」 (`TeamConfirm`) or 「战斗开始」
+/// (`TeamConfirmInterlude`) in the bottom-right button. Both are the same team
+/// confirmation page for the battle runner.
+pub(crate) fn is_team_confirm_screen(screen: Screen) -> bool {
+    matches!(screen, Screen::TeamConfirm | Screen::TeamConfirmInterlude)
+}
+
 /// Normalized location of the Master outfit icon on the TeamConfirm page.
 /// The game keeps this control anchored to the lower-left corner across
 /// landscape resolutions; the generous padding covers small layout shifts.
@@ -90,7 +97,7 @@ impl Runner {
             };
             let image_path = snapshot.path().join("team-confirm.png");
             match self.sidecar().detect(Some(&image_path)).recoverable()? {
-                Ok(Screen::TeamConfirm) => {}
+                Ok(screen) if is_team_confirm_screen(screen) => {}
                 Ok(_) => {
                     self.transition_battle_flow(BattleFlowEvent::BattleLoadRetryDeferred);
                     self.emit_debug("TeamConfirm", "当前帧已不在队伍确认页，等待下一次画面识别");
@@ -155,7 +162,10 @@ impl Runner {
             return false;
         };
         let image_path = snapshot.path().join("team-confirm.png");
-        matches!(self.sidecar().detect(Some(&image_path)), Ok(Screen::TeamConfirm))
+        matches!(
+            self.sidecar().detect(Some(&image_path)),
+            Ok(screen) if is_team_confirm_screen(screen)
+        )
             && !self.sidecar().recognize_owned_grand_ce(&image_path, None)
                 .is_ok_and(|frame| frame.popup_present)
     }

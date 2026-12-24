@@ -2,6 +2,12 @@ use super::*;
 use std::path::Path;
 
 #[test]
+fn battle_detection_scope_includes_both_team_confirm_variants() {
+    assert!(super::types::BATTLE_DETECTION_SCREENS.contains(&"TeamConfirm"));
+    assert!(super::types::BATTLE_DETECTION_SCREENS.contains(&"TeamConfirmInterlude"));
+}
+
+#[test]
 fn support_diagnostics_preserve_per_row_grand_icon_scores_on_the_wire() {
     let diagnostics: SupportDiagnostics = serde_json::from_value(serde_json::json!({
         "listRegion": {"x": 0.0, "y": 0.2, "w": 1.0, "h": 0.8},

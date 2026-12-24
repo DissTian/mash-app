@@ -230,7 +230,7 @@ impl Runner {
             .sidecar()
             .detect(Some(image_path))
             .map_err(|error| error.to_string())?;
-        if page != Screen::TeamConfirm {
+        if !is_team_confirm_screen(page) {
             return Err("请回到「队伍确认」后重新检查".into());
         }
         self.sidecar()
@@ -304,7 +304,7 @@ impl Runner {
             return ReturnPage::Popup(frame.cancel);
         }
         match self.sidecar().detect(Some(image_path)) {
-            Ok(Screen::TeamConfirm) => ReturnPage::Confirmation,
+            Ok(screen) if is_team_confirm_screen(screen) => ReturnPage::Confirmation,
             // A formation frame can arrive while confirmation already handles
             // input. The upper-left Close and Back hitboxes overlap.
             Ok(Screen::TeamChange) => ReturnPage::Formation,
